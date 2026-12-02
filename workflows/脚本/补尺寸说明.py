@@ -150,11 +150,11 @@ TARGETS = [
     "MoodyKrea2_V8SE_T2I_FP8_1Pass.json",
     "Qwen21_T2I_INT8_1Pass.json",
     "Flux3Klein_T2I_INT8_1Pass.json",
-    "MossMixV41_T2I_INT8_1Pass.json",
+    "MossMixV6_T2I_INT8_1Pass.json",
 ]
 LITERAL = {
     "Flux3Klein_Edit_INT8_1Pass.json": None,
-    "MossMixV41_Edit_INT8_1Pass.json": None,
+    "MossMixV6_Edit_INT8_1Pass.json": None,
 }
 FOLLOW = [
     "PornMaster_Flux2Klein9B_Edit_FP8_1Pass.json",
