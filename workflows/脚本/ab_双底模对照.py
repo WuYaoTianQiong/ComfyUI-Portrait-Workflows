@@ -82,6 +82,11 @@ def build_api(workflow_path, model, text, seed, width, height, prefix):
         elif t == "KSamplerAdvanced" and "noise_seed" in ins:
             ins["noise_seed"] = seed
             hit["seed"] += 1
+        elif t == "KSampler" and "seed" in ins:
+            # Moss / ZIT 等工作流用的是普通 KSampler（字段 seed 而非 noise_seed），
+            # 不补这一支会让两次对照各自 randomize，种子对不上。
+            ins["seed"] = seed
+            hit["seed"] += 1
         elif t == "SaveImage":
             ins["filename_prefix"] = prefix
             hit["save"] += 1
