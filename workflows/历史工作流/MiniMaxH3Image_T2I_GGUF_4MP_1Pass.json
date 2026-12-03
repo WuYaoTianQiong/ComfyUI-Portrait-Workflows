@@ -1,0 +1,714 @@
+{
+  "id": "8f3c1a6e-0d2b-4c55-9a11-4a0c1b7d2e01",
+  "revision": 0,
+  "last_node_id": 10,
+  "last_link_id": 12,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "UnetLoaderGGUF",
+      "pos": [
+        40,
+        120
+      ],
+      "size": [
+        420,
+        58
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "unet_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "unet_name"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            1
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "UnetLoaderGGUF"
+      },
+      "widgets_values": [
+        "minimax_h3_image_pruned-Q3_K_M.gguf"
+      ],
+      "title": "① H3-Image 剪枝 Q3_K_M GGUF（8.2G，能出 4MP）",
+      "widgets_values_named": {
+        "unet_name": "minimax_h3_image_pruned-Q3_K_M.gguf"
+      }
+    },
+    {
+      "id": 2,
+      "type": "CLIPLoader",
+      "pos": [
+        40,
+        260
+      ],
+      "size": [
+        420,
+        106
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "clip_name"
+          },
+          "link": null
+        },
+        {
+          "name": "type",
+          "type": "COMBO",
+          "widget": {
+            "name": "type"
+          },
+          "link": null
+        },
+        {
+          "name": "device",
+          "type": "COMBO",
+          "widget": {
+            "name": "device"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            2
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "minimax",
+        "cpu"
+      ],
+      "title": "② 文本编码器（必须 device=cpu，否则抢显存）",
+      "widgets_values_named": {
+        "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "type": "minimax",
+        "device": "cpu"
+      }
+    },
+    {
+      "id": 3,
+      "type": "VAELoader",
+      "pos": [
+        40,
+        420
+      ],
+      "size": [
+        420,
+        58
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "vae_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "vae_name"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            3,
+            4
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "minimax_h3_image_vae_fp16.safetensors"
+      ],
+      "title": "③ H3-Image 专用 VAE（不是视频那个）",
+      "widgets_values_named": {
+        "vae_name": "minimax_h3_image_vae_fp16.safetensors"
+      }
+    },
+    {
+      "id": 4,
+      "type": "ResolutionSizer",
+      "pos": [
+        40,
+        520
+      ],
+      "size": [
+        420,
+        130
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "aspect_ratio",
+          "type": "COMBO",
+          "widget": {
+            "name": "aspect_ratio"
+          },
+          "link": null
+        },
+        {
+          "name": "base_megapixels",
+          "type": "FLOAT",
+          "widget": {
+            "name": "base_megapixels"
+          },
+          "link": null
+        },
+        {
+          "name": "quality",
+          "type": "COMBO",
+          "widget": {
+            "name": "quality"
+          },
+          "link": null
+        },
+        {
+          "name": "multiple",
+          "type": "INT",
+          "widget": {
+            "name": "multiple"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "width",
+          "type": "INT",
+          "links": [
+            11
+          ]
+        },
+        {
+          "name": "height",
+          "type": "INT",
+          "links": [
+            12
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ResolutionSizer"
+      },
+      "widgets_values": [
+        "9:16 (Portrait Widescreen)",
+        4.0,
+        "1.0x",
+        32
+      ],
+      "title": "④ 画幅（4.0MiP → 1536×2720；multiple 必须 32）",
+      "widgets_values_named": {
+        "aspect_ratio": "9:16 (Portrait Widescreen)",
+        "base_megapixels": 4.0,
+        "quality": "1.0x",
+        "multiple": 32
+      }
+    },
+    {
+      "id": 5,
+      "type": "MiniMaxH3ImageConditioning",
+      "pos": [
+        520,
+        120
+      ],
+      "size": [
+        460,
+        300
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 2
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 3
+        },
+        {
+          "name": "images.image_1",
+          "type": "IMAGE",
+          "shape": 7,
+          "link": null
+        },
+        {
+          "name": "prompt",
+          "type": "STRING",
+          "widget": {
+            "name": "prompt"
+          },
+          "link": null
+        },
+        {
+          "name": "width",
+          "type": "INT",
+          "widget": {
+            "name": "width"
+          },
+          "link": 11
+        },
+        {
+          "name": "height",
+          "type": "INT",
+          "widget": {
+            "name": "height"
+          },
+          "link": 12
+        }
+      ],
+      "outputs": [
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "links": [
+            5,
+            6
+          ]
+        },
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            7
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MiniMaxH3ImageConditioning"
+      },
+      "widgets_values": [
+        "写实摄影，85mm 定焦，正面半身，25 岁中国女性，黑长直发，白色棉质衬衫，站在落地窗前，午后侧逆光，浅景深，自然皮肤纹理，胶片颗粒，真实质感",
+        1536,
+        2720
+      ],
+      "title": "⑤ 提示词（宽高由 ④ 决定）",
+      "widgets_values_named": {
+        "prompt": "写实摄影，85mm 定焦，正面半身，25 岁中国女性，黑长直发，白色棉质衬衫，站在落地窗前，午后侧逆光，浅景深，自然皮肤纹理，胶片颗粒，真实质感",
+        "width": 1536,
+        "height": 2720
+      }
+    },
+    {
+      "id": 6,
+      "type": "ConditioningZeroOut",
+      "pos": [
+        1020,
+        120
+      ],
+      "size": [
+        240,
+        46
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "link": 5
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            8
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ConditioningZeroOut"
+      },
+      "widgets_values": null,
+      "title": "⑥ 负向置零（本模型无负向）"
+    },
+    {
+      "id": 7,
+      "type": "KSampler",
+      "pos": [
+        1020,
+        220
+      ],
+      "size": [
+        320,
+        262
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 1
+        },
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "link": 6
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "link": 8
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 7
+        },
+        {
+          "name": "seed",
+          "type": "INT",
+          "widget": {
+            "name": "seed"
+          },
+          "link": null
+        },
+        {
+          "name": "control_after_generate",
+          "type": "COMBO",
+          "widget": {
+            "name": "control_after_generate"
+          },
+          "link": null
+        },
+        {
+          "name": "steps",
+          "type": "INT",
+          "widget": {
+            "name": "steps"
+          },
+          "link": null
+        },
+        {
+          "name": "cfg",
+          "type": "FLOAT",
+          "widget": {
+            "name": "cfg"
+          },
+          "link": null
+        },
+        {
+          "name": "sampler_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "sampler_name"
+          },
+          "link": null
+        },
+        {
+          "name": "scheduler",
+          "type": "COMBO",
+          "widget": {
+            "name": "scheduler"
+          },
+          "link": null
+        },
+        {
+          "name": "denoise",
+          "type": "FLOAT",
+          "widget": {
+            "name": "denoise"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            9
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "KSampler"
+      },
+      "widgets_values": [
+        42,
+        "randomize",
+        6,
+        1,
+        "euler",
+        "simple",
+        1
+      ],
+      "title": "⑦ 采样：6 步 / CFG1（别改）",
+      "widgets_values_named": {
+        "seed": 42,
+        "steps": 6,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1
+      }
+    },
+    {
+      "id": 8,
+      "type": "VAEDecode",
+      "pos": [
+        1400,
+        220
+      ],
+      "size": [
+        210,
+        46
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 9
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 4
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            10
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      },
+      "widgets_values": null
+    },
+    {
+      "id": 9,
+      "type": "SaveImage",
+      "pos": [
+        1400,
+        320
+      ],
+      "size": [
+        420,
+        400
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 10
+        },
+        {
+          "name": "filename_prefix",
+          "type": "STRING",
+          "widget": {
+            "name": "filename_prefix"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage"
+      },
+      "widgets_values": [
+        "MiniMaxH3Image_T2I_GGUF"
+      ],
+      "title": "⑧ 出图（文件名前缀可改）",
+      "widgets_values_named": {
+        "filename_prefix": "MiniMaxH3Image_T2I_GGUF"
+      }
+    },
+    {
+      "id": 10,
+      "type": "MarkdownNote",
+      "pos": [
+        520,
+        470
+      ],
+      "size": [
+        460,
+        460
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "MarkdownNote"
+      },
+      "widgets_values": [
+        "## MiniMax H3-Image 文生图（原生 4MP，12G 可跑）\n\n**怎么用**：改「提示词」框，画幅在 ④ 里选比例；点运行即可。\n\n**默认 9:16 / 4.0MiP → 1536×2720（4.2MP）**，实测热态 **33 秒**（5070 12G），原生 4MP 直出，不用再过超分。\n画布必须是 **32 的倍数**（④ 的 `multiple` 填 32，别改小）；低于约 1MP 会崩脸。\n\n**首次出图慢是正常的，不是卡死**：新提示词要先在 CPU 上编码（文本编码器 320 亿参数），额外约 **150~180 秒**（提示词越长越久；实测 362 字中文提示词约 160 秒，整张图共 195 秒）。这段时间 ComfyUI 不显示进度，但 CPU 是满载的；\n同一提示词只换种子则只要 30 秒左右。**所以不适合批量扫提示词。**\n\n**固定参数，别改**：6 步 / CFG 1 / euler / simple；负向用 `ConditioningZeroOut`（这个模型没有负向提示词）。\n\n**Atelier 画质档**：0.1x / 0.25x / 0.5x / 0.75x / 1.0x。注意 0.1x（160×288，0.05MP）和 0.25x（384×672，0.26MP）远低于模型约 1MP 的崩脸阈值，只当草稿试构图；正式出图用 0.5x（9:16 → 768×1376，1.06MP；2:3 → 832×1248 已实测人脸正常）、0.75x 或 1.0x。\n\n**依赖提醒**：① 用的是 GGUF 权重，需要 `ComfyUI-GGUF` **已打 2026-12-03 的补丁**\n（`loader.py` 允许 minimax 架构 + `nodes.py` 读同名 `.config.json` 旁挂）。\n重装/升级该插件后若报 `Unknown model architecture`，说明补丁丢了：\n把 ① 换成 `UNETLoader` + `minimax_h3_image_pruned_w4a8.safetensors`（能跑，但只到 2.4MP，4MP 会慢到 164 秒）。\n\n**适合**：单张人像过稿（皮肤毛孔、发丝比 Krea2 更实）、带中文字的图（实测零错字）、一次成 4MP。\n**不适合**：批量出图、多角色宽幅（约一半概率多长腿，出图务必验手验腿）。"
+      ],
+      "title": "使用说明"
+    }
+  ],
+  "links": [
+    [
+      1,
+      1,
+      0,
+      7,
+      0,
+      "MODEL"
+    ],
+    [
+      2,
+      2,
+      0,
+      5,
+      0,
+      "CLIP"
+    ],
+    [
+      3,
+      3,
+      0,
+      5,
+      1,
+      "VAE"
+    ],
+    [
+      4,
+      3,
+      0,
+      8,
+      1,
+      "VAE"
+    ],
+    [
+      5,
+      5,
+      0,
+      6,
+      0,
+      "CONDITIONING"
+    ],
+    [
+      6,
+      5,
+      0,
+      7,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      7,
+      5,
+      1,
+      7,
+      3,
+      "LATENT"
+    ],
+    [
+      8,
+      6,
+      0,
+      7,
+      2,
+      "CONDITIONING"
+    ],
+    [
+      9,
+      7,
+      0,
+      8,
+      0,
+      "LATENT"
+    ],
+    [
+      10,
+      8,
+      0,
+      9,
+      0,
+      "IMAGE"
+    ],
+    [
+      11,
+      4,
+      0,
+      5,
+      4,
+      "INT"
+    ],
+    [
+      12,
+      4,
+      1,
+      5,
+      5,
+      "INT"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.85,
+      "offset": [
+        0,
+        0
+      ]
+    },
+    "atelier": {
+      "quality_tiers": [
+        "0.1x",
+        "0.25x",
+        "0.5x",
+        "0.75x",
+        "1.0x"
+      ],
+      "default_quality": "1.0x"
+    }
+  },
+  "version": 0.4
+}
