@@ -225,3 +225,27 @@ workflows/.workbuddy/
 # 工具 ACL 恢复产物（acl-backup/acl-report，2026-11-21 归类为工具缓存）
 /.acl-recovery/
 
+
+# 2026-12-03 清理：会话内的诊断/探针/一次性实测脚本（结论已入文档/日志，不入库）
+workflows/脚本/atelier/_ab/
+workflows/脚本/atelier/_build_*.py
+workflows/脚本/atelier/_check_*.py
+workflows/脚本/atelier/_corners.py
+workflows/脚本/atelier/_count_*.py
+workflows/脚本/atelier/_dbg_*.py
+workflows/脚本/atelier/_detect_*.py
+workflows/脚本/atelier/_diag_*.py
+workflows/脚本/atelier/_dump*.py
+workflows/脚本/atelier/_eval_*.py
+workflows/脚本/atelier/_fetch_*.py
+workflows/脚本/atelier/_left*.py
+workflows/脚本/atelier/_probe_*.py
+workflows/脚本/atelier/_submit_*.py
+workflows/脚本/_ab_breast_slider.py
+workflows/脚本/_ab_log.txt
+workflows/脚本/_ab_metrics.py
+workflows/脚本/_ab_out/
+workflows/脚本/_png_diff.py
+# 安全扫描工具缓存 / 误建的空文件
+workflows/.security/
+workflows/白月光（纯享版）–
