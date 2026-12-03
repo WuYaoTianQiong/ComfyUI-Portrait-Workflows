@@ -265,6 +265,9 @@ class Settings(BaseSettings):
     port: int = 8656
     no_browser: bool = False  # ATELIER_NO_BROWSER=1：启动时不自动开浏览器（冒烟/测试用）
     comfyui_api: str = "http://127.0.0.1:8188"
+    # ComfyUI /ws 事件流：进度与完成时刻的主信号源。
+    # ATELIER_COMFYUI_WS=0 可关掉，退回纯轮询（排查「是不是 ws 引起的问题」时用）。
+    comfyui_ws: bool = True
     comfyui_root_env: str | None = None  # 手动覆盖用
     # 独立指定 ComfyUI 的出图根（ComfyUI 用 --output-directory 或 output 挂到别的盘时）
     comfyui_output_dir: Path | None = None

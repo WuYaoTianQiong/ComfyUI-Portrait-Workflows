@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 
 import { apiDelete, apiGet, apiPost, viewUrl } from '../api/client'
+import { setImageFavorite } from '../api/images'
 import Icon from './Icon.vue'
 import { useToast } from '../composables/useToast'
 import { useImageLocation } from '../composables/useImageLocation'
@@ -66,6 +67,17 @@ const props = withDefaults(
     canOpenGallery?: boolean
     /** 是否显示「改参重跑」：需要父组件接 `rerun` 事件并把重跑弹层挂起来。 */
     canRerun?: boolean
+    /** 是否显示「替换碎片重跑」：需要父组件接 `replace-rerun` / `replace-rerun-settings`。 */
+    canReplaceRerun?: boolean
+    /** 免弹窗重跑已开启：按钮高亮，普通点击直接提交，右键打开设置。 */
+    quickReplaceEnabled?: boolean
+    /** 替换碎片重跑提交中。 */
+    replaceRerunning?: boolean
+    /**
+     * 再抬一层：只有「开在已抬升弹窗里的灯箱」需要（如替换碎片里的结果预览），
+     * 否则会被父弹窗的遮罩盖住。
+     */
+    raised?: boolean
     /**
      * 文件类操作：下载原图 / 在资源管理器中打开目录 / 出片档案 / 存储位置。
      * 这些入口都依赖 ComfyUI input/output/temp 三目录内的 `filename`；
@@ -85,6 +97,10 @@ const emit = defineEmits<{
   (e: 'regenerate', item: HistoryItem): void
   /** 用这张图的参数打开「改参重跑」（提示词 / 分辨率可编辑）。 */
   (e: 'rerun', item: HistoryItem): void
+  /** 按替换碎片设置重跑；免弹窗开启时父组件直接提交。 */
+  (e: 'replace-rerun', item: HistoryItem): void
+  /** 右键按钮：打开替换碎片设置（免弹窗开启时改配置 / 取消）。 */
+  (e: 'replace-rerun-settings', item: HistoryItem): void
   /** 跳到这条图片对应的提示词（旧版「跳到提示词」）。 */
   (e: 'jump-to-prompt', promptId: number): void
   /** 到画廊里按文件名定位这张图（任务侧打开时才有意义）。 */
@@ -127,6 +143,17 @@ function displayUrl(target: HistoryItem): string {
 const canRegenerate = computed(
   () => !!(item.value?.prompt_id || (item.value?.prompt_params as Record<string, unknown> | null)?.prompt),
 )
+/**
+ * 替换碎片重跑要锁定的提示词：优先直接关联的 `prompt_id`；
+ * 替换碎片产物被后端解绑后只剩 `prompt_params.source_prompt_id`，也认它。
+ */
+const replacePromptId = computed(() => {
+  const direct = Number(item.value?.prompt_id ?? 0)
+  if (Number.isFinite(direct) && direct > 0) return direct
+  const params = item.value?.prompt_params as Record<string, unknown> | null | undefined
+  const source = Number(params?.source_prompt_id ?? 0)
+  return Number.isFinite(source) && source > 0 ? source : 0
+})
 const hasPrev = computed(() => props.index > 0)
 const hasNext = computed(() => props.index < props.items.length - 1)
 
@@ -335,12 +362,33 @@ function resetViewState() {
 
 const busy = ref(false)
 
+/**
+ * 收藏状态。
+ *
+ * 画廊传给灯箱的是打开时的列表快照，收藏后父级重新拉列表也不会改到这份数据，
+ * 所以写操作成功后先在本地更新，避免星标要等关闭重开才变。
+ */
+const favoriteOverride = ref<boolean | null>(null)
+const isFavorite = computed(() => favoriteOverride.value ?? !!item.value?.is_favorite)
+
+watch(
+  () => item.value?.id,
+  () => {
+    favoriteOverride.value = null
+  },
+)
+
 async function toggleFavorite() {
-  if (!item.value) return
+  if (!item.value || props.readonly || busy.value) return
   busy.value = true
   try {
-    await apiPost(`/api/images/${item.value.id}/favorite`)
-    toast.success(item.value.is_favorite ? '已取消收藏' : '已收藏')
+    // 传显式目标值：后端是幂等设置，重试/重复请求不会把收藏翻回去
+    const target = !isFavorite.value
+    const res = await setImageFavorite(item.value.id, favoriteWithPrompt.value, target)
+    const active = typeof res?.is_favorite === 'boolean' ? res.is_favorite : target
+    favoriteOverride.value = active
+    if (active && res?.prompt_favorited) toast.success('已收藏，并同步收藏关联提示词')
+    else toast.success(active ? '已收藏' : '已取消收藏')
     emit('changed')
   } catch (e) {
     toast.error(`操作失败：${e instanceof Error ? e.message : String(e)}`)
@@ -349,7 +397,7 @@ async function toggleFavorite() {
   }
 }
 
-const { deleteFiles, outputSubfolder } = useSettings()
+const { deleteFiles, outputSubfolder, favoriteWithPrompt } = useSettings()
 
 async function removeItem() {
   if (!item.value) return
@@ -1176,12 +1224,23 @@ function toggleInfo() {
 // ---------------------------------------------------------------------------
 
 /**
- * 键盘：← → 翻页，+/- 缩放，0 重置，f 翻转，r 旋转。
+ * 键盘：← → 翻页，+/- 缩放，0 重置，f 翻转，r 旋转，s 收藏。
  * Esc 由 useEscapeLayer 统一处理（弹层栈只有最上面一层响应）。
  */
 function onKey(event: KeyboardEvent) {
   if (previewRef.value) return
   if (event.defaultPrevented) return
+  // 在输入框/下拉里打字时不能触发单键快捷键
+  const target = event.target as HTMLElement | null
+  if (
+    target &&
+    (target.isContentEditable ||
+      target.tagName === 'INPUT' ||
+      target.tagName === 'TEXTAREA' ||
+      target.tagName === 'SELECT')
+  ) {
+    return
+  }
   if (event.key === 'ArrowLeft') go(-1)
   else if (event.key === 'ArrowRight') go(1)
   else if (event.key === '+' || event.key === '=') zoomBy(1.2)
@@ -1189,11 +1248,19 @@ function onKey(event: KeyboardEvent) {
   else if (event.key === '0') resetView()
   else if (event.key === 'f' || event.key === 'F') flip()
   else if (event.key === 'r' || event.key === 'R') rotate90()
+  else if (
+    (event.key === 's' || event.key === 'S') &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey
+  ) {
+    toggleFavorite()
+  }
 }
 </script>
 
 <template>
-  <div v-if="item" class="lightbox" @click.self="onRootClick">
+  <div v-if="item" class="lightbox" :class="{ raised }" @click.self="onRootClick">
     <header class="bar">
       <span class="pos">{{ index + 1 }} / {{ items.length }}</span>
       <span class="spacer" />
@@ -1294,6 +1361,26 @@ function onKey(event: KeyboardEvent) {
         <Icon v-if="!regenerating" name="refresh-cw" />
       </button>
       <button
+        v-if="canReplaceRerun && replacePromptId && !readonly"
+        class="tool"
+        :class="{ active: quickReplaceEnabled, loading: replaceRerunning }"
+        :disabled="replaceRerunning"
+        :data-tip="
+          replaceRerunning
+            ? '正在提交替换重跑…'
+            : quickReplaceEnabled
+              ? '一键重跑：按已记住的替换设置，没配置就用原提示词；右键改设置'
+              : '按替换碎片设置重跑这张图（没配置就直接用原提示词）'
+        "
+        :aria-label="
+          quickReplaceEnabled ? '一键按替换设置重跑（右键改设置）' : '按替换碎片设置重跑'
+        "
+        @click="emit('replace-rerun', item)"
+        @contextmenu.prevent="emit('replace-rerun-settings', item)"
+      >
+        <Icon v-if="!replaceRerunning" name="wand-2" />
+      </button>
+      <button
         v-if="item.prompt_id && !readonly"
         class="tool"
         data-tip="跳到这条提示词"
@@ -1305,11 +1392,17 @@ function onKey(event: KeyboardEvent) {
       <button
         v-if="!readonly"
         class="tool"
-        :data-tip="item.is_favorite ? '取消收藏' : '收藏'"
-        :aria-label="item.is_favorite ? '取消收藏' : '收藏'"
+        :data-tip="
+          isFavorite
+            ? '取消收藏 (S)'
+            : favoriteWithPrompt
+              ? '收藏 (S) · 同时收藏关联提示词'
+              : '收藏 (S)'
+        "
+        :aria-label="isFavorite ? '取消收藏 (S)' : '收藏 (S)'"
         @click="toggleFavorite"
       >
-        {{ item.is_favorite ? '★' : '☆' }}
+        {{ isFavorite ? '★' : '☆' }}
       </button>
       <button class="tool" data-tip="水平翻转 (F)" aria-label="水平翻转 (F)" @click="flip">⇋</button>
       <button class="tool" data-tip="旋转 90° (R)" aria-label="旋转 90° (R)" @click="rotate90">⟳</button>
@@ -1415,7 +1508,18 @@ function onKey(event: KeyboardEvent) {
             <dt>存储位置</dt>
             <dd class="path" :title="outputPath">{{ outputPath }}</dd>
           </div>
-          <div v-if="item.prompt_name"><dt>提示词</dt><dd>{{ item.prompt_name }}</dd></div>
+          <div v-if="item.prompt_id || item.prompt_name">
+            <dt>提示词</dt>
+            <dd
+              v-if="item.prompt_id"
+              class="linkable"
+              :title="`查看提示词${item.prompt_name ? `：${item.prompt_name}` : ` #${item.prompt_id}`}（可返回本图）`"
+              @click.stop="jumpToPrompt(item.prompt_id!)"
+            >
+              {{ item.prompt_name || `#${item.prompt_id}` }} ↗
+            </dd>
+            <dd v-else>{{ item.prompt_name }}</dd>
+          </div>
         </dl>
 
         <button
@@ -1443,7 +1547,7 @@ function onKey(event: KeyboardEvent) {
         </p>
 
         <p class="hint">
-          快捷键：← → 翻页 · 滚轮/+ − 缩放 · 拖拽平移 · 0 重置 · F 翻转 · R 旋转 · Esc 关闭
+          快捷键：← → 翻页 · 滚轮/+ − 缩放 · 拖拽平移 · 0 重置 · F 翻转 · R 旋转 · S 收藏 · Esc 关闭
         </p>
       </div>
     </aside>
@@ -1834,6 +1938,11 @@ function onKey(event: KeyboardEvent) {
   transition: opacity var(--dur) var(--ease);
 }
 
+/* 灯箱里的灯箱（如抬升弹窗中的结果预览）：必须高于父弹窗遮罩 */
+.lightbox.raised {
+  z-index: calc(var(--z-modal-raised) + 1);
+}
+
 .bar {
   position: relative;
   z-index: 3;
@@ -2096,8 +2205,8 @@ function onKey(event: KeyboardEvent) {
   left: 16px;
   bottom: 16px;
   z-index: 2;
-  /* 刚好容纳快捷键那一行（实测文本 402px + 左右内边距 20px + 边框 2px），不再多余加宽 */
-  width: min(432px, 86vw);
+  /* 刚好容纳快捷键那一行（含新增的「S 收藏」），不再多余加宽 */
+  width: min(500px, 86vw);
   max-height: min(52vh, 460px);
   display: flex;
   flex-direction: column;

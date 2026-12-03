@@ -20,16 +20,19 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
 from PIL import Image as PILImage, ImageOps
+from pydantic import BaseModel
 
 from app.config import settings
 from app.services import assets
 from app.services.asset_store import AssetStore, ComfyAssetRef
 from app.services.image_formats import is_heif
+from app.services.thumbnail import THUMB_SIZE
 from app.services.paths import (
     IMAGE_EXTENSIONS,
     _resolve_if_reparse,
     is_safe_image_ref,
     missing_image_response,
+    resolve_image_path,
     resolve_local_image,
 )
 
@@ -86,7 +89,9 @@ def serve_thumbnail(
     filename: str = Query(...),
     subfolder: str = Query(""),
     type: str = Query("output"),
-    size: int = Query(300),
+    # 缺省就用「标准尺寸」：与入库预热同一个数字，前端不传 size 时必然命中缓存。
+    # 传了别的尺寸（密集列表）才会另生成一份，那是另一种用途。
+    size: int = Query(THUMB_SIZE),
     v: str = Query(None),  # cache-busting 版本号，仅用于生成不同 URL，不参与处理逻辑
 ):
     if not is_safe_image_ref(filename, subfolder, type):
@@ -108,6 +113,50 @@ def clear_thumbnail_cache():
             path.unlink(missing_ok=True)
             count += 1
     return {"success": True, "deleted": count}
+
+
+class ImageRefIn(BaseModel):
+    filename: str
+    subfolder: str = ""
+    img_type: str = "output"
+
+
+class ImageExistsRequest(BaseModel):
+    refs: list[ImageRefIn]
+
+
+#: 一次最多核多少张：横评面板一批最多 100 格，留一倍余量即可。
+MAX_EXISTS_REFS = 200
+
+
+@router.post("/media/exists")
+def check_images_exist(req: ImageExistsRequest):
+    """批量核对图片文件是否还在（供横评 / 试跑面板做「已被删除」状态同步）。
+
+    为什么不用列表接口：试跑出的图不一定已经入库，去 `/api/images` 搜「同名」
+    既可能搜不到（误判删除），也要付一次分页查询；这里只做路径解析 + stat，
+    不发任何对 ComfyUI 的请求，几百个引用一次往返就够。
+
+    `version` 取源文件 st_mtime_ns：前端拿它当缩略图的 cache-busting 版本，
+    "同名覆盖"也会换 URL，不会一直显示旧图。
+    """
+    items = []
+    for ref in req.refs[:MAX_EXISTS_REFS]:
+        path = resolve_image_path(ref.filename or "", ref.subfolder or "", ref.img_type or "output")
+        version = None
+        if path is not None:
+            try:
+                version = str(path.stat().st_mtime_ns)
+            except OSError:
+                path = None
+        items.append({
+            "filename": ref.filename,
+            "subfolder": ref.subfolder or "",
+            "img_type": ref.img_type or "output",
+            "exists": path is not None,
+            "version": version,
+        })
+    return {"items": items}
 
 
 # ---------------------------------------------------------------------------

@@ -62,7 +62,14 @@ export interface MatrixWarning {
   text: string
 }
 
-export type MatrixCellStatus = 'idle' | 'queued' | 'running' | 'done' | 'error'
+/**
+ * 格子的可见状态。
+ *
+ * `gone` 与 `error` 分开：任务本身跑成功了，只是成图文件被删/被清理 ——
+ * 这两件事的处理方式不同（前者重跑即可，后者要查 ComfyUI）。混成一个红框
+ * 「失败」会让用户以为是生成失败，去排查根本不存在的问题。
+ */
+export type MatrixCellStatus = 'idle' | 'queued' | 'running' | 'done' | 'error' | 'gone'
 
 /**
  * 格子里的成图。
@@ -77,6 +84,10 @@ export interface MatrixImage {
   subfolder?: string | null
   img_type?: string | null
   is_favorite?: boolean
+  /** 源文件版本（st_mtime_ns）：缩略图 URL 带上它，同名覆盖也能立刻换图。 */
+  version?: string | null
+  /** 库里标记为「文件缺失」的记录：有 id 也不能当有效成图用 */
+  missing?: boolean
 }
 
 /** 一格 = 一个工作流 × 一个种子 = 一个 job（一流一 job，图片归属才不会错标）。 */
@@ -92,6 +103,8 @@ export interface MatrixCell {
   jobId: number | null
   error: string
   image: MatrixImage | null
+  /** 运行中进度：只有当前正在跑的那一格有值（ComfyUI 的 progress/max） */
+  progress?: { value: number; max: number } | null
 }
 
 export function cellKey(path: string, col: number): string {

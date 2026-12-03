@@ -108,6 +108,13 @@
   entity_tags，不能只写文本，否则标签筛选和计数看不到新条目。
   写完后按 entity_tags 重算 tags.usage_count，避免新标签在 UI 里显示 0。
 
+【分级同步（2026-11-29 补）】
+  写了 `18+` 标签还不够：Atelier 的有效分级取
+  `asset_overrides`（显式 nsfw/safe）优先，其次才是 tags/note 里的 NSFW
+  关键词（命中 = 「待确认」）。只写 tags 会让条目停在「待确认」，
+  18+ 筛选/计数对不上 —— 入库时现在会自动补一条 nsfw 覆盖行；
+  若覆盖行已是人工设定的 safe，脚本不覆盖，只打 `[RATING]` 告警等人裁决。
+
 【安全 lint（2026-11-07）】
   - 明确裸露 → 自动追加 `18+` + `随机排除`；
   - 服装只描述上衣 / 未覆盖下装 → 自动追加 `随机排除`；
@@ -169,6 +176,11 @@
   - 元数据行 parse_metadata 主正则要求全字段（Steps/CFG/Sampler/Seed/Model/width/height）
     同时存在才能匹配；2026-11-15 起补了一条兜底：只写 `width: 896, height: 1120`
     也能识别，其余字段留空。这样符合比例规范（比例只进 DB 字段、不进碎片正文）。
+  - ⚠️ --import-names 是「按序号套标题」：JSON 的键必须与输入块的顺序一致。
+    2026-11-29 事故：用一套按 job 升序生成的 json 去套按另一顺序排的块，
+    69 条里 43 条标题张冠李戴，且脚本全程零报错。现在有 [TITLE] 告警兜底
+    （标题与正文的字符重合率 NAME_OVERLAP_MIN 以下、标题重复、条数对不上），
+    但**入库前仍必须 --dry-run 并逐条看 [TITLE]**。
   - 如果块中包含元数据行但碎片数为 0，检查 metadata 行后的 body 是否正常
     被 parse_fragments 解析（2026-07-10 发现过因元数据行干扰导致的 0 碎片问题）。
 
@@ -566,6 +578,54 @@ def validate_safety(frags, prompt_text):
     return warns
 
 
+#: 标题与正文的 bigram 覆盖率下限。低于它说明标题多半配错了条目。
+#:
+#: 2026-11-29 事故：72 条用 --import-names 入库，外部 json 是按另一套顺序
+#: 生成的，而输入块是 job 升序，脚本按位置套标题 → 69 条里 43 条张冠李戴，
+#: 全程零告警（标题错了不会报错，只会在某天翻库时才发现）。
+#:
+#: 两个实现过的坑，都记录在这里：
+#:   1. 单字重合会误判 ——「怪诞束缚」的「束」撞上「一束舞台灯」就算 25%，
+#:      错位标题全被放过；必须用 bigram。
+#:   2. 只比"单段最高值"也会漏 ——「深夜卧室·随性短发·手机闪光」里的
+#:      「短发」在任意女性正文里都常见，3 个 bigram 命中 1 个就过关。
+#:      改成**整篇覆盖率**（标题 bigram 有多少比例出现在正文里）后，
+#:      正确标题实测最低 0.18、错位标题实测最高 0.11，0.15 正好分开。
+NAME_OVERLAP_MIN = 0.15
+
+_NAME_STRIP_RE = re.compile(r'[\s·，。；、：,.;:!！?？（）()【】「」『』\-—…]+')
+
+
+def _bigrams(text):
+    norm = _NAME_STRIP_RE.sub('', text or '')
+    return {norm[i:i + 2] for i in range(len(norm) - 1)}
+
+
+def _name_overlap(name, text):
+    """标题与一段正文的 bigram 重合率（以标题的 bigram 为分母，0~1）。"""
+    a, b = _bigrams(name), _bigrams(text)
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a)
+
+
+def validate_name(name, frags):
+    """标题层检查：标题的用词必须能在这条正文里找到，防止按序号套错条目。
+
+    算的是**整篇覆盖率**：标题的 bigram 里有多少比例出现在正文任意一片中。
+    只比"某一类型片段"或"单段最高值"都会漏（见 NAME_OVERLAP_MIN 的注释）。
+    """
+    if not name or name.startswith('__LLM_NEED_NAME_'):
+        return []
+    body = '\n'.join(v for v in (frags or {}).values() if v)
+    if not body:
+        return []
+    coverage = _name_overlap(name, body)
+    if coverage >= NAME_OVERLAP_MIN:
+        return []
+    return [f'标题「{name}」与正文只重合 {coverage:.0%}：核对是否按序号套错了条目']
+
+
 def safety_tags(frags, prompt_text):
     """根据安全 lint 生成自动标签：裸露 → 18+ + 随机排除；服装不完整 → 随机排除。"""
     tags = []
@@ -603,6 +663,67 @@ def _sync_prompt_tags(cur, prompt_id, tags_text, now):
             )
 
 
+#: UI 内容分级里「18+」对应的覆盖表取值（见 app/services/asset_meta.py）。
+RATING_NSFW = 'nsfw'
+
+
+def _sync_rating_override(cur, prompt_id, tags_text, now):
+    """tags 含 18+ 时，同步写 `asset_overrides` 的 nsfw 分级。
+
+    ## 为什么必须写两张表
+
+    Atelier 的有效分级（`asset_meta.prompt_rating`）是：
+
+        asset_overrides 有显式 nsfw/safe  → 用它
+        否则 tags/note 命中 NSFW 关键词   → pending（UI 显示「待确认」）
+        否则                              → safe
+
+    只往 `prompts.tags` 写 `18+` 只是让条目掉进「待确认」，**不会变成 18+**：
+    安全模式下虽然一样被隐藏，但它是按「待确认」隐藏的，18+ 筛选、计数、
+    随机池的 NSFW 判断都把它算在另一档。
+
+    2026-11-29 踩过：598 条标了 18+，其中 160 条（含刚入的 69 条）没有覆盖行，
+    前端一直显示「待确认」，用户直接来问「为什么还是待确认」。
+
+    ## 冲突处理
+
+    已有覆盖行时：
+      - 已是 nsfw → 不动；
+      - 是 safe   → **不覆盖**，只告警。人工明确的 safe 比批量脚本的 18+ 更具体，
+                    宁可让脚本提示人来裁决，也不要静默翻转人工判定；
+      - rating 为空 → 补成 nsfw。
+    """
+    names = {n.strip() for n in re.split(r'[,，;；]', tags_text or '') if n.strip()}
+    if SAFETY_NSFW_TAG not in names:
+        return None
+    key = str(prompt_id)
+    try:
+        row = cur.execute(
+            "SELECT id, rating FROM asset_overrides WHERE asset_type='prompt' AND asset_key=?",
+            (key,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return f'第 {prompt_id} 条：库里没有 asset_overrides 表，18+ 分级未同步（前端会显示待确认）'
+    if row is None:
+        cur.execute(
+            "INSERT INTO asset_overrides "
+            "(asset_type, asset_key, rating, usable, usable_note, risk, updated_at) "
+            "VALUES ('prompt', ?, ?, NULL, '', '', ?)",
+            (key, RATING_NSFW, now),
+        )
+        return None
+    if row[1] == RATING_NSFW:
+        return None
+    if row[1] == 'safe':
+        return (f'第 {prompt_id} 条：标签写了 18+，但覆盖表是 safe —— 未覆盖，'
+                f'请人工确认到底哪个对')
+    cur.execute(
+        "UPDATE asset_overrides SET rating=?, updated_at=? WHERE id=?",
+        (RATING_NSFW, now, row[0]),
+    )
+    return None
+
+
 def insert_records(records, dry_run=False):
     now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     if dry_run:
@@ -638,6 +759,11 @@ def insert_records(records, dry_run=False):
             # 1b. 标签文本 → entity_tags（UI 筛选/详情只读 entity_tags）
             _sync_prompt_tags(cur, prompt_id, r['tags'], now)
 
+            # 1c. 18+ 还要落 asset_overrides：只写 tags 会停在「待确认」态
+            rating_warn = _sync_rating_override(cur, prompt_id, r['tags'], now)
+            if rating_warn:
+                print(f'  [RATING] {rating_warn}')
+
             # 2. 兼容旧模板体系：新 UI 已直接解析 prompts，保留写入不读也无害；
             #    若确认不再使用模板页，可以删掉这一段以减少冗余行。
             cur.execute(
@@ -671,7 +797,7 @@ def main():
     p = argparse.ArgumentParser(description='批量插入提示词 V2')
     p.add_argument('--file', required=True)
     p.add_argument('--dry-run', action='store_true')
-    p.add_argument('--strict', action='store_true', help='严格：结构 / 纯度 / 安全 lint 任一告警即跳过')
+    p.add_argument('--strict', action='store_true', help='严格：结构 / 纯度 / 安全 / 标题 lint 任一告警即跳过')
     p.add_argument('--llm-name', action='store_true',
                    help='LLM模式：输出每个提示词的碎片信息，复制给AI生成标题后再用 --import-names 导入')
     p.add_argument('--import-names', type=str, metavar='JSONFILE',
@@ -687,8 +813,15 @@ def main():
         with open(args.import_names, 'r', encoding='utf-8') as f:
             llm_name_map = {int(k): v for k, v in json.load(f).items()}
         print(f'已加载 {len(llm_name_map)} 条 LLM 标题')
+        # --import-names 按「序号」套标题，序号与输入块顺序不一致就会整批错位。
+        # 条数对不上是最直接的信号，先拦一次。
+        n_blocks = len(split_blocks(text))
+        if len(llm_name_map) != n_blocks:
+            print(f'  [TITLE] 标题条数({len(llm_name_map)}) 与输入块数({n_blocks}) 不一致：'
+                  f'序号可能整体错位，请逐条核对 [TITLE] 告警')
 
     records = []
+    seen_names = {}
     for idx, block in enumerate(split_blocks(text)):
         meta, body = parse_metadata(block)
         body = block if meta is None else body  # 无元数据时整块当作 body
@@ -724,14 +857,27 @@ def main():
             prompt_text = body
         safety_warns = validate_safety(frags if has_frags else {}, prompt_text)
 
+        # 标题先算出来再检查：--import-names 是「按序号套标题」，一旦 json 的
+        # 序号与输入块顺序不一致，整批标题都会张冠李戴，必须在入库前拦住。
+        name = _resolve_name(generate_name(frags if has_frags else {}, body, idx, args),
+                             idx, llm_name_map, args)
+        name_warns = validate_name(name, frags if has_frags else {})
+        if not name.startswith('__LLM_NEED_NAME_'):
+            if name in seen_names:
+                name_warns.append(f'标题「{name}」重复出现（第 {seen_names[name] + 1} 条与第 {idx + 1} 条同名）')
+            else:
+                seen_names[name] = idx
+
         for w in structure_warns:
             print(f'  [WARN] {w}')
         for w in purity_warns:
             print(f'  [WARN] {w}')
         for w in safety_warns:
             print(f'  [SAFETY] {w}')
-        if args.strict and (structure_warns or purity_warns or safety_warns):
-            print(f'  [SKIP] strict：结构/纯度/安全 lint 未通过')
+        for w in name_warns:
+            print(f'  [TITLE] {w}')
+        if args.strict and (structure_warns or purity_warns or safety_warns or name_warns):
+            print(f'  [SKIP] strict：结构/纯度/安全/标题 lint 未通过')
             continue
 
         extra_tags = safety_tags(frags if has_frags else {}, prompt_text)
@@ -741,8 +887,7 @@ def main():
         )
 
         records.append({
-            'name': _resolve_name(generate_name(frags if has_frags else {}, body, idx, args),
-                                  idx, llm_name_map, args),
+            'name': name,
             'prompt': prompt_text, 'negative_prompt': neg,
             'steps': meta['steps'], 'cfg_scale': meta['cfg_scale'],
             'sampler': meta['sampler'], 'seed': meta['seed'],

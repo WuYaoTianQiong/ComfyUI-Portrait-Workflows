@@ -3,7 +3,7 @@
  *
  * 覆盖 §7 姿势相关 8 行的判定核心：
  * 分组键（体系|姿势编号，编号缺失回退 id）、角度顺序、体系药丸计数与 18+ 后缀、
- * 筛选语义（体系 / 分类 / 角度 / 搜索）、三库共用分页切片（每页 20/60/100/200）、
+ * 筛选语义（体系 / 分类 / 角度 / 搜索）、三库共用分页切片（每页 20/60/100/200/1000）、
  * 灯箱角度与跨组翻页、图片地址（depth 仅 pose、无二次拼接）。
  */
 
@@ -310,11 +310,12 @@ describe('体系药丸与 18+ 后缀', () => {
 describe('分页切片（三库共用）', () => {
   const items = Array.from({ length: 25 }, (_, index) => `i${index}`)
 
-  it('每页条数只允许 20 / 60 / 100 / 200，默认 60，脏值回落 60', () => {
-    expect([...PAGE_SIZES]).toEqual([20, 60, 100, 200])
+  it('每页条数只允许 20 / 60 / 100 / 200 / 1000，默认 60，脏值回落 60', () => {
+    expect([...PAGE_SIZES]).toEqual([20, 60, 100, 200, 1000])
     expect(DEFAULT_PAGE_SIZE).toBe(60)
     expect(normalizePageSize(20)).toBe(20)
     expect(normalizePageSize(200)).toBe(200)
+    expect(normalizePageSize(1000)).toBe(1000)
     expect(normalizePageSize('100')).toBe(100)
     // 非法值（不在下拉选项内 / 0 / undefined / NaN）一律回落 60
     expect(normalizePageSize(50)).toBe(60)

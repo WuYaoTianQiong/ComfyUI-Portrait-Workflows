@@ -26,6 +26,7 @@ from app.services.workflow_catalog import (
 )
 from app.services.workflow_parser import (
     RatioNotSupported, apply_quality_tiers, build_size_preview,
+    cached_object_info_only, skip_default_prefill,
     detect_workflow_caps, detect_workflow_params, find_loadimage_nodes,
     loadimage_role, load_workflow, inject_prompt, resolve_seed,
 )
@@ -242,19 +243,24 @@ def list_workflows(
     ),
 ):
     """列出所有可用工作流；视频工作流默认隐藏（结果中心只处理图片）。"""
-    results = list_valid_workflows(include_video=include_video, scope=scope)
+    # 解析期间 object_info 只读缓存、绝不联网：冷启动那次拉取实测约 3 秒，
+    # 而它对列表结果只影响 widget 顺序/默认值，拿不到会走既有降级路径。
+    # skip_default_prefill 单独再关掉"补必填默认值"——那一步只为提交服务，
+    # 列表不需要，且「补默认值」本身绝不能降级（曾导致出图 aspect_ratio=None 被 400）。
+    with cached_object_info_only(), skip_default_prefill():
+        results = list_valid_workflows(include_video=include_video, scope=scope)
 
-    # input_count / slots 必须在路由层显式补上：只靠模型默认值会把漏填字段静默变成 0
-    for item in results:
-        input_count, slots, extra_kind, figures = _workflow_loadimage_info(item["path"])
-        item["input_count"] = input_count
-        # 角色能力只对合成台生效；scope=all 保持向后兼容，统一给空数组。
-        # scope=studio 下空 slots 的工作流已在目录层被过滤，走到这里的必然非空。
-        item["slots"] = slots if scope == "studio" else []
-        # 第 4 槽语义同样只对合成台生效（hair / person_b / 空串）。
-        item["extra_kind"] = extra_kind if scope == "studio" else ""
-        # 图号表同理：合成台要用它把提示词里的「图N」标到对应槽位。
-        item["figure_numbers"] = figures if scope == "studio" else {}
+        # input_count / slots 必须在路由层显式补上：只靠模型默认值会把漏填字段静默变成 0
+        for item in results:
+            input_count, slots, extra_kind, figures = _workflow_loadimage_info(item["path"])
+            item["input_count"] = input_count
+            # 角色能力只对合成台生效；scope=all 保持向后兼容，统一给空数组。
+            # scope=studio 下空 slots 的工作流已在目录层被过滤，走到这里的必然非空。
+            item["slots"] = slots if scope == "studio" else []
+            # 第 4 槽语义同样只对合成台生效（hair / person_b / 空串）。
+            item["extra_kind"] = extra_kind if scope == "studio" else ""
+            # 图号表同理：合成台要用它把提示词里的「图N」标到对应槽位。
+            item["figure_numbers"] = figures if scope == "studio" else {}
 
     if scope == "studio":
         # 合成台：三槽（人像+服装+姿势）优先 → 画廊本机改版 > 参考库专用 > 库根 → 新到旧。

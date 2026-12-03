@@ -14,11 +14,15 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import shutil
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from peewee import IntegrityError
 
 from app.models import EntityTag, Image, ImageCategory, ImageTag, db
 from app.config import settings
@@ -211,6 +215,185 @@ def purge_tombstones(keep_days: int = TOMBSTONE_KEEP_DAYS, dry_run: bool = True)
         recalc_usage_counts()
     except Exception:
         logger.exception("墓碑回收后重算标签计数失败")
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 子目录分隔符重复合并
+# ---------------------------------------------------------------------------
+
+def _path_identity(filename, subfolder, img_type) -> tuple[str, str, str]:
+    from app.services.image_store import normalize_subfolder
+
+    return (filename or "", normalize_subfolder(subfolder), img_type or "output")
+
+
+def _richness(row) -> tuple:
+    """挑「信息更全」的一行作为保留行：带任务关联 > 带提示词 > 带 comfyui id。
+
+    同分时取 id 大的（最新那次写入通常带着完整参数）——用 id 兜底保证结果确定，
+    不会因为每次集合顺序不同而漂移。
+    """
+    return (
+        row.job_id is not None,
+        row.prompt_id is not None,
+        bool(row.comfyui_prompt_id),
+        row.id or 0,
+    )
+
+
+def _merge_params(keeper_raw: str | None, donor_raw: str | None) -> str | None:
+    """合并两行的 prompt_params：同名键保留 keeper 的非空值，其余从 donor 补齐。"""
+    if not donor_raw:
+        return keeper_raw
+    try:
+        keeper = json.loads(keeper_raw) if keeper_raw else {}
+    except ValueError:
+        return keeper_raw or donor_raw
+    try:
+        donor = json.loads(donor_raw)
+    except ValueError:
+        return keeper_raw
+    if not isinstance(keeper, dict) or not isinstance(donor, dict):
+        return keeper_raw or donor_raw
+    merged = {}
+    for key in set(keeper) | set(donor):
+        kv = keeper.get(key)
+        merged[key] = kv if kv not in (None, "") else donor.get(key)
+    text = json.dumps(merged, ensure_ascii=False)
+    return text if text != keeper_raw else keeper_raw
+
+
+def _relation_rows(model, owner_id: int):
+    """取某张图的关联行：image_tags/image_categories 用 image 外键，entity_tags 用多态 id。"""
+    if model is EntityTag:
+        return model.select().where(model.entity_id == owner_id)
+    return model.select().where(model.image == owner_id)
+
+
+def _merge_child_relations(keeper_id: int, donor_id: int) -> int:
+    """把 donor 的标签/分类关联并到 keeper 上，重复的直接删掉。返回迁移条数。"""
+    moved = 0
+    for model, fk_name in (
+        (ImageTag, "tag_id"),
+        (ImageCategory, "category_id"),
+        (EntityTag, "tag_id"),
+    ):
+        keep_ids = {getattr(r, fk_name) for r in _relation_rows(model, keeper_id)}
+        for row in list(_relation_rows(model, donor_id)):
+            val = getattr(row, fk_name)
+            if val in keep_ids:
+                row.delete_instance()
+                continue
+            if model is EntityTag:
+                EntityTag.update(entity_id=keeper_id).where(EntityTag.id == row.id).execute()
+            else:
+                model.update({model.image: keeper_id}).where(model.id == row.id).execute()
+            keep_ids.add(val)
+            moved += 1
+    return moved
+
+
+def merge_subfolder_duplicates(dry_run: bool = True, attempts: int = 3) -> dict:
+    """把 `a\\b` 与 `a/b` 这种「同一文件两种分隔符」的存活行合并成一行。
+
+    背景：ComfyUI `/history` 在 Windows 上返回反斜杠子目录，磁盘扫描用正斜杠；
+    唯一索引建在原始字符串上，于是同一张图被存成两行（一行 local 带任务/提示词，
+    一行 disk_scan 只有文件信息），画廊里一张图出现两遍。
+
+    处理策略（**不删磁盘文件**）：
+    - 同键有多行 → 合并标签/分类/收藏/提示词参数到信息最全的那行，其余**软删除**；
+    - 同键只有一行但带 `\\` → 就地改写成 `/`（这行本身就是唯一记录，不能删）。
+
+    真正执行时整批放在一个事务里：中途撞唯一索引（后台扫描恰好此时插了同键行）
+    就整体回滚重试，绝不留下"合并了一半"的状态——这个函数本身也是幂等的。
+    """
+    if dry_run:
+        return _merge_subfolder_duplicates_pass(True)
+
+    for attempt in range(1, attempts + 1):
+        try:
+            with db.atomic():
+                # 每轮都重新读存活行：上一轮若回滚，库已回到原状
+                return _merge_subfolder_duplicates_pass(False)
+        except IntegrityError as exc:
+            logger.warning(
+                "合并子目录重复：第 %s/%s 次撞唯一索引（并发写入），整批回滚重试: %s",
+                attempt, attempts, exc,
+            )
+            time.sleep(0.4 * attempt)
+    raise RuntimeError(f"合并子目录重复连续 {attempts} 次失败，已回滚未改动数据")
+
+
+def _merge_subfolder_duplicates_pass(dry_run: bool) -> dict:
+    from app.services.image_store import normalize_subfolder
+    from app.services.paths import build_view_url
+
+    rows = list(Image.select().where(Image.is_deleted == False))  # noqa: E712
+    groups: dict[tuple[str, str, str], list] = {}
+    for r in rows:
+        groups.setdefault(_path_identity(r.filename, r.subfolder, r.img_type), []).append(r)
+
+    result = {
+        "live": len(rows), "duplicate_groups": 0, "merged": 0,
+        "normalized": 0, "relations": 0, "favorites": 0, "samples": [],
+    }
+    for key, group in groups.items():
+        bad = [r for r in group if "\\" in (r.subfolder or "")]
+        if not bad:
+            continue
+        if len(group) == 1:
+            row = bad[0]
+            norm = normalize_subfolder(row.subfolder)
+            result["normalized"] += 1
+            if len(result["samples"]) < 10:
+                result["samples"].append((row.id, None, key[0], f"{row.subfolder} -> {norm}"))
+            if not dry_run:
+                Image.update(subfolder=norm).where(Image.id == row.id).execute()
+            continue
+
+        keeper = max(group, key=_richness)
+        result["duplicate_groups"] += 1
+        for donor in group:
+            if donor.id == keeper.id:
+                continue
+            updates: dict = {}
+            for field in ("job_id", "prompt_id", "comfyui_prompt_id", "captured_at", "preview"):
+                if getattr(keeper, field) in (None, "") and getattr(donor, field) not in (None, ""):
+                    updates[field] = getattr(donor, field)
+            if donor.is_favorite and not keeper.is_favorite:
+                updates["is_favorite"] = True
+            merged_pp = _merge_params(keeper.prompt_params, donor.prompt_params)
+            if merged_pp != keeper.prompt_params:
+                updates["prompt_params"] = merged_pp
+            if updates and not dry_run:
+                Image.update(**updates).where(Image.id == keeper.id).execute()
+            for name, value in updates.items():
+                setattr(keeper, name, value)
+
+            result["merged"] += 1
+            if len(result["samples"]) < 10:
+                result["samples"].append(
+                    (donor.id, keeper.id, key[0], f"{donor.subfolder} -> 保留 #{keeper.id}")
+                )
+            if not dry_run:
+                result["relations"] += _merge_child_relations(keeper.id, donor.id)
+                Image.update(is_deleted=True).where(Image.id == donor.id).execute()
+        if keeper.is_favorite:
+            result["favorites"] += 1
+
+        # 保留行的 subfolder 归一必须放在最后：重复行此刻都已软删除，否则
+        # 部分唯一索引会因"两条 is_deleted=0 且同键"直接撞 UNIQUE。
+        norm = normalize_subfolder(keeper.subfolder)
+        if (keeper.subfolder or "") != norm:
+            if not dry_run:
+                Image.update(
+                    subfolder=norm,
+                    view_url=build_view_url(
+                        keeper.filename or "", norm, keeper.img_type or "output"
+                    ),
+                ).where(Image.id == keeper.id).execute()
+            keeper.subfolder = norm
     return result
 
 

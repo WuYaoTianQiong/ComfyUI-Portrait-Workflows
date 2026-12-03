@@ -26,6 +26,19 @@ LIVE_ONLY_FILTER = SQL("is_deleted=0")
 CONFLICT_TARGET = (Image.filename, Image.subfolder, Image.img_type)
 
 
+def normalize_subfolder(raw: str | None) -> str:
+    """把 subfolder 统一成 `/` 分隔的相对路径。
+
+    ComfyUI 的 `/history` 在 Windows 上返回反斜杠（`自拍71_20261202\\p1751`），
+    磁盘扫描一律用正斜杠。唯一索引建在**原始字符串**上，两种写法被当成两个键：
+    任务写入插一条 `...\\p1751`，下一轮磁盘扫描认为它没见过 `.../p1751`，再插一条
+    `source=disk_scan`，画廊里同一张图就出现两遍。
+
+    所以「入库键」必须只保留一种形态，且必须收在写入入口，不能指望每个调用方自觉。
+    """
+    return (raw or "").strip().replace("\\", "/")
+
+
 def upsert_image(
     insert_values: dict,
     update_values: dict,
@@ -36,7 +49,17 @@ def upsert_image(
     only_when_job_null=True 时只更新 `job_id IS NULL` 的行：已被任务写入的行带着
     `source=composer/faceswap` 这类富参数（含组合来源、节点映射、种子），同步只能从
     ComfyUI history 反推出较弱的数据，覆盖即丢信息。
+
+    `subfolder` 在入口统一规范化（见 `normalize_subfolder`）：插入值与冲突更新值都
+    按 `/` 形态落地，避免同一文件因分隔符不同被存成两行。
     """
+    insert_values = dict(insert_values)
+    if "subfolder" in insert_values:
+        insert_values["subfolder"] = normalize_subfolder(insert_values["subfolder"])
+    update_values = dict(update_values)
+    if Image.subfolder in update_values:
+        update_values[Image.subfolder] = normalize_subfolder(update_values[Image.subfolder])
+
     conflict_kwargs = {
         "conflict_target": list(CONFLICT_TARGET),
         "conflict_where": LIVE_ONLY_FILTER,

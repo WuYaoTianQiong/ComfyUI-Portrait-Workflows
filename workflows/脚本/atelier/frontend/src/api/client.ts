@@ -163,9 +163,19 @@ export function assetUrl(
   )
 }
 
+/**
+ * 标准缩略图尺寸 —— 前端唯一的那个数字。
+ *
+ * 后端入库后按同一个尺寸预热（`app/services/thumbnail.py: THUMB_SIZE`），
+ * 网格按这个尺寸取才命中文件缓存。曾经横评格子写 400、预热写 600，
+ * 结果每一张都要拿原图现转，「图出来慢」被当成加载问题查了半天。
+ * 需要更小的图（密集列表）请显式传 size，那是另一种用途。
+ */
+export const THUMB_SIZE = 600
+
 export function thumbnailUrl(
   item: ImageRef & { id?: number; version?: string | null },
-  size = 600,
+  size = THUMB_SIZE,
 ): string {
   return assetUrl(item, 'thumb', size)
 }

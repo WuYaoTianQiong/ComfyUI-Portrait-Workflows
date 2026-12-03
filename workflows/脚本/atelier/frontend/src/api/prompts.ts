@@ -35,8 +35,18 @@ export function updatePrompt(id: number, payload: Partial<PromptDetail>) {
   return apiPut<{ success: boolean }>(`/api/prompts/${id}`, payload)
 }
 
-export function setPromptFavorite(id: number) {
-  return apiPost<{ success: boolean; is_favorite: boolean }>(`/api/prompts/${id}/favorite`)
+/**
+ * 设置提示词收藏。
+ *
+ * `favorite` 显式给出目标状态时后端是幂等的（连点/重试不会来回翻转）；
+ * 不传则兼容旧行为（取反）。
+ */
+export function setPromptFavorite(id: number, favorite?: boolean) {
+  return apiPost<{ success: boolean; is_favorite: boolean }>(
+    `/api/prompts/${id}/favorite`,
+    undefined,
+    typeof favorite === 'boolean' ? { favorite } : {},
+  )
 }
 
 export function setPromptPinned(id: number) {
@@ -55,8 +65,8 @@ export function deletePrompt(id: number) {
   return apiDelete<{ success: boolean }>(`/api/prompts/${id}`)
 }
 
-export function batchFavoritePrompts(ids: number[]) {
-  return apiPost<{ success: boolean }>('/api/prompts/batch_favorite', { ids }, { favorite: true })
+export function batchFavoritePrompts(ids: number[], favorite = true) {
+  return apiPost<{ success: boolean }>('/api/prompts/batch_favorite', { ids }, { favorite })
 }
 
 export function batchDeletePrompts(ids: number[]) {

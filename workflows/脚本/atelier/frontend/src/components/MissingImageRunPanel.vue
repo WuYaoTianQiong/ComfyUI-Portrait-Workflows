@@ -7,7 +7,7 @@ import { submitGenerateMissing } from '../api/runs'
 import Modal from './Modal.vue'
 import EmptyState from './EmptyState.vue'
 import Skeleton from './Skeleton.vue'
-import { useSettings } from '../composables/useSettings'
+import { useScopedWorkflow, useSettings } from '../composables/useSettings'
 import { useWorkflowQuality } from '../composables/useWorkflowQuality'
 import { useWorkflowAspectRatio } from '../composables/useWorkflowAspectRatio'
 import { useWorkflowCaps } from '../composables/useWorkflowCaps'
@@ -38,10 +38,15 @@ interface MissingItem {
   height: number | null
 }
 
-const { workflowPath, orientation } = useSettings()
-const quality = useWorkflowQuality(workflowPath)
-const aspectRatio = useWorkflowAspectRatio(workflowPath)
-const { workflows, allWorkflows } = useWorkflows()
+/**
+ * 本弹窗自己一份工作流 / 画质 / 比例：补跑常用的流往往不是页面上的文生图流，
+ * 在这里换掉不该改掉提示词页的选择；还没选过时用页面当前的值当初值。
+ */
+const { workflowPath: pageWorkflowPath, orientation } = useSettings()
+const workflowPath = useScopedWorkflow(() => 'prompt.missing', () => pageWorkflowPath.value)
+const quality = useWorkflowQuality(workflowPath, 'prompt.missing')
+const aspectRatio = useWorkflowAspectRatio(workflowPath, 'prompt.missing')
+const { workflows, allWorkflows } = useWorkflows(workflowPath)
 const { caps, qualityOptions, aspectRatios, defaultRatio } = useWorkflowCaps(
   workflowPath, allWorkflows, aspectRatio,
 )

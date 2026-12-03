@@ -2,17 +2,24 @@
 import type { PromptListItem } from '../api/types'
 import Icon from './Icon.vue'
 
-defineProps<{
+const props = defineProps<{
   item: PromptListItem
   active: boolean
   picked: boolean
   tags: string[]
 }>()
 
-defineEmits<{
+const emit = defineEmits<{
   select: [id: number]
   toggle: [id: number]
+  /** 右键 / 点「⋯」：视口坐标交给 ContextMenu 自己贴边收回 */
+  context: [payload: { id: number; x: number; y: number }]
 }>()
+
+/** 行菜单的坐标取鼠标位置：右键在行内任何地方都能唤出，不用去瞄那个「⋯」 */
+function openMenu(event: MouseEvent) {
+  emit('context', { id: props.item.id, x: event.clientX, y: event.clientY })
+}
 </script>
 
 <template>
@@ -21,6 +28,7 @@ defineEmits<{
     :data-id="item.id"
     :class="{ active, picked }"
     @click="$emit('select', item.id)"
+    @contextmenu.prevent.stop="openMenu"
   >
     <button
       class="row-check"
@@ -54,6 +62,16 @@ defineEmits<{
         <span v-for="tag in tags" :key="tag" class="tag">{{ tag }}</span>
       </div>
     </div>
+    <button
+      class="row-menu"
+      type="button"
+      title="更多操作（右键这一行也能唤出）"
+      aria-label="更多操作"
+      @click.stop="openMenu"
+      @contextmenu.prevent.stop="openMenu"
+    >
+      ⋯
+    </button>
   </div>
 </template>
 
@@ -135,6 +153,32 @@ defineEmits<{
 .row-body {
   flex: 1;
   min-width: 0;
+}
+
+/* 「⋯」：宽度常占、只在悬浮/选中时显形，避免鼠标扫过时整列文字左右跳。
+   它和右键唤出的是同一张菜单，这里只是给不知道能右键的人一个可见入口。 */
+.row-menu {
+  flex: none;
+  width: 16px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--fs-sm);
+  line-height: 18px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease);
+}
+
+.row:hover .row-menu,
+.row.active .row-menu,
+.row-menu:focus-visible {
+  opacity: 1;
+}
+
+.row-menu:hover {
+  color: var(--text);
 }
 
 .row-title {

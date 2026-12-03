@@ -785,6 +785,66 @@
         "title": "CreateOutputFolderRequest",
         "type": "object"
       },
+      "DeleteDuplicatesRequest": {
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "title": "Dry Run",
+            "type": "boolean"
+          },
+          "ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Ids",
+            "type": "array"
+          }
+        },
+        "title": "DeleteDuplicatesRequest",
+        "type": "object"
+      },
+      "EthnicityApplyItem": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "EthnicityApplyItem",
+        "type": "object"
+      },
+      "EthnicityApplyRequest": {
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "title": "Dry Run",
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/EthnicityApplyItem"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "title": "EthnicityApplyRequest",
+        "type": "object"
+      },
       "FaceswapRequest": {
         "properties": {
           "aspect_ratio": {
@@ -1595,6 +1655,70 @@
         "title": "ImageDetailResponse",
         "type": "object"
       },
+      "ImageExistsRequest": {
+        "properties": {
+          "refs": {
+            "items": {
+              "$ref": "#/components/schemas/ImageRefIn"
+            },
+            "title": "Refs",
+            "type": "array"
+          }
+        },
+        "required": [
+          "refs"
+        ],
+        "title": "ImageExistsRequest",
+        "type": "object"
+      },
+      "ImageRatingRequest": {
+        "description": "批量设置图片分级；`rating=\"\"` = 清除覆盖，回落到派生口径。",
+        "properties": {
+          "ids": {
+            "default": [],
+            "items": {
+              "type": "integer"
+            },
+            "title": "Ids",
+            "type": "array"
+          },
+          "rating": {
+            "default": "",
+            "title": "Rating",
+            "type": "string"
+          },
+          "sync_prompt": {
+            "default": true,
+            "title": "Sync Prompt",
+            "type": "boolean"
+          }
+        },
+        "title": "ImageRatingRequest",
+        "type": "object"
+      },
+      "ImageRefIn": {
+        "properties": {
+          "filename": {
+            "title": "Filename",
+            "type": "string"
+          },
+          "img_type": {
+            "default": "output",
+            "title": "Img Type",
+            "type": "string"
+          },
+          "subfolder": {
+            "default": "",
+            "title": "Subfolder",
+            "type": "string"
+          }
+        },
+        "required": [
+          "filename"
+        ],
+        "title": "ImageRefIn",
+        "type": "object"
+      },
       "ImageRunInfo": {
         "description": "一次出图的完整上下文：来自任务行 + 参数快照 + ComfyUI history/PNG 元数据。",
         "properties": {
@@ -1823,6 +1947,16 @@
             ],
             "title": "Orientation"
           },
+          "progress": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/JobProgress"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "prompt_id": {
             "anyOf": [
               {
@@ -1904,6 +2038,28 @@
           }
         },
         "title": "JobListResponse",
+        "type": "object"
+      },
+      "JobProgress": {
+        "description": "采样进度：只有「当前正在跑」的那个条目会带，其余为空。\n\n前端横评格子在「生成中」时显示 `progress / max`，状态文字不变时\n数字在动，用户才能确认任务没有卡住。",
+        "properties": {
+          "current_node": {
+            "default": "",
+            "title": "Current Node",
+            "type": "string"
+          },
+          "max": {
+            "default": 0,
+            "title": "Max",
+            "type": "integer"
+          },
+          "progress": {
+            "default": 0,
+            "title": "Progress",
+            "type": "integer"
+          }
+        },
+        "title": "JobProgress",
         "type": "object"
       },
       "JobSnapshot": {
@@ -3958,6 +4114,22 @@
         "title": "RunTextRequest",
         "type": "object"
       },
+      "ScanRequest": {
+        "properties": {
+          "force": {
+            "default": false,
+            "title": "Force",
+            "type": "boolean"
+          },
+          "scope": {
+            "default": "18+",
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "title": "ScanRequest",
+        "type": "object"
+      },
       "StatsResponse": {
         "properties": {
           "fragment_count": {
@@ -4704,13 +4876,13 @@
             }
           },
           {
-            "description": "nsfw / safe；空 = 全部",
+            "description": "nsfw / safe / pending；空 = 全部",
             "in": "query",
             "name": "rating",
             "required": false,
             "schema": {
               "default": "",
-              "description": "nsfw / safe；空 = 全部",
+              "description": "nsfw / safe / pending；空 = 全部",
               "title": "Rating",
               "type": "string"
             }
@@ -6829,6 +7001,46 @@
         ]
       }
     },
+    "/api/images/rating": {
+      "post": {
+        "description": "把选中图片设为 18+ / 待确认 / 安全，并同步到来源提示词。\n\n分级是派生的（图片覆盖 > 来源提示词 > 安全），只改图片覆盖会出现\n\"图上 18+、提示词页还是安全\"的两套账，所以默认把同一分级写给来源提示词。\n注意该提示词下的其它图片会一起变（它们继承提示词分级）。",
+        "operationId": "set_images_rating_api_images_rating_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImageRatingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Images Rating",
+        "tags": [
+          "图片"
+        ]
+      }
+    },
     "/api/images/reveal": {
       "post": {
         "description": "按 id 或 (filename, subfolder, type) 在资源管理器中定位原图。\n\n任务/结果中心里的图可能还没入库（没有 id），所以提供按文件名定位的入口；\n路径仍走 `resolve_image_path`，越界与不存在的文件都会被拒绝。",
@@ -6951,8 +7163,22 @@
     },
     "/api/images/sync/light": {
       "post": {
-        "description": "轻量增量同步：画廊刷新/挂载时调用，只返回新增条数，不拉列表。\n\n刷新页面本身不触发任何扫描，旧实现只能等 writer 每 30 秒扫一次盘，外部\nComfyUI 出的图最多要等半分钟才出现。这里让刷新动作显式跑一次增量扫描\n（目录 mtime 缓存命中时很快），前端再按 `added` 决定是否重拉列表。\n\n不复用 `/images/sync`：那条是强制全量扫描并返回 500 条列表（实测约 1s），\n挂在每次页面加载上太重，也会让前端多做一次无意义的列表解析。",
+        "description": "轻量增量同步：画廊刷新/手动点「刷新」时调用，只返回新增条数。\n\n刷新页面本身不触发任何扫描，旧实现只能等 writer 每 30 秒扫一次盘，外部\nComfyUI 出的图最多要等半分钟才出现。这里让刷新动作显式跑一次增量扫描\n（目录 mtime 缓存命中时很快），前端再按 `added` 决定是否重拉列表。\n\n**节流**：一次真扫里 `_sync_comfyui_history` 要拉 ComfyUI 的 /history，\n实测约 1.2s —— 连点刷新就是在白白重复这 1.2s。因此\n`_LIGHT_SYNC_MIN_INTERVAL` 秒内直接返回上次结果（`throttled=true`）；\n想强制真扫就带 `force=true`（「重新扫描」按钮走这条）。\n\n不复用 `/images/sync`：那条是强制全量扫描并返回 500 条列表，挂在刷新上太重。",
         "operationId": "sync_history_light_api_images_sync_light_post",
+        "parameters": [
+          {
+            "description": "true=跳过节流，立即真扫",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "true=跳过节流，立即真扫",
+              "title": "Force",
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -6961,6 +7187,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Sync History Light",
@@ -7304,6 +7540,7 @@
     },
     "/api/images/{item_id}/favorite": {
       "post": {
+        "description": "收藏图片；`favorite` 显式给出时是幂等设置（连点/重试不会来回翻转）。\n\n`with_prompt=true` 且图片有关联提示词时，一并设为已收藏。",
         "operationId": "toggle_favorite_api_images__item_id__favorite_post",
         "parameters": [
           {
@@ -7313,6 +7550,27 @@
             "schema": {
               "title": "Item Id",
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "with_prompt",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "With Prompt",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "显式目标状态；不传则兼容旧行为（取反）",
+            "in": "query",
+            "name": "favorite",
+            "required": false,
+            "schema": {
+              "description": "显式目标状态；不传则兼容旧行为（取反）",
+              "title": "Favorite",
+              "type": "boolean"
             }
           }
         ],
@@ -7890,6 +8148,46 @@
         ]
       }
     },
+    "/api/media/exists": {
+      "post": {
+        "description": "批量核对图片文件是否还在（供横评 / 试跑面板做「已被删除」状态同步）。\n\n为什么不用列表接口：试跑出的图不一定已经入库，去 `/api/images` 搜「同名」\n既可能搜不到（误判删除），也要付一次分页查询；这里只做路径解析 + stat，\n不发任何对 ComfyUI 的请求，几百个引用一次往返就够。\n\n`version` 取源文件 st_mtime_ns：前端拿它当缩略图的 cache-busting 版本，\n\"同名覆盖\"也会换 URL，不会一直显示旧图。",
+        "operationId": "check_images_exist_api_media_exists_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImageExistsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Check Images Exist",
+        "tags": [
+          "媒体与文件浏览"
+        ]
+      }
+    },
     "/api/media/image": {
       "get": {
         "operationId": "proxy_image_api_media_image_get",
@@ -7988,7 +8286,7 @@
             "name": "size",
             "required": false,
             "schema": {
-              "default": 300,
+              "default": 600,
               "title": "Size",
               "type": "integer"
             }
@@ -8205,6 +8503,17 @@
               "title": "Content Rating",
               "type": "string"
             }
+          },
+          {
+            "description": "true=仅收藏, false=仅未收藏, 空=全部",
+            "in": "query",
+            "name": "favorite",
+            "required": false,
+            "schema": {
+              "description": "true=仅收藏, false=仅未收藏, 空=全部",
+              "title": "Favorite",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -8405,6 +8714,251 @@
         ]
       }
     },
+    "/api/prompts/duplicates": {
+      "get": {
+        "description": "读**上次查重结果**（不重新计算）。\n\n判重是 O(n²) 级的全库比较，绝不能挂在页面加载上。这里只读\n`prompt_dup_scans` 里最后一次成功的结果；库已变动或从未扫过时返回\n`stale=true`，前端提示「点查重」。",
+        "operationId": "list_duplicate_groups_api_prompts_duplicates_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "scope",
+            "required": false,
+            "schema": {
+              "default": "18+",
+              "title": "Scope",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Duplicate Groups",
+        "tags": [
+          "提示词"
+        ]
+      }
+    },
+    "/api/prompts/duplicates/delete": {
+      "post": {
+        "description": "删除指定的重复条目（只解除出图关联，不删图、不删模板）。",
+        "operationId": "delete_duplicate_prompts_api_prompts_duplicates_delete_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeleteDuplicatesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Duplicate Prompts",
+        "tags": [
+          "提示词"
+        ]
+      }
+    },
+    "/api/prompts/duplicates/scan": {
+      "post": {
+        "description": "手动触发查重：登记任务后立刻返回，计算在后台线程里跑。",
+        "operationId": "start_duplicate_scan_api_prompts_duplicates_scan_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Start Duplicate Scan",
+        "tags": [
+          "提示词"
+        ]
+      }
+    },
+    "/api/prompts/duplicates/scan/{scan_id}": {
+      "get": {
+        "description": "轮询某次查重的进度 / 结果。",
+        "operationId": "get_duplicate_scan_api_prompts_duplicates_scan__scan_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scan_id",
+            "required": true,
+            "schema": {
+              "title": "Scan Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Duplicate Scan",
+        "tags": [
+          "提示词"
+        ]
+      }
+    },
+    "/api/prompts/ethnicity": {
+      "get": {
+        "description": "列出需要统一成亚洲人的条目（只读）。\n\n`notes` 是即将做的修改说明；`face_before` / `face_after` 给出片段对比，\n前端可以直接做 diff 展示。",
+        "operationId": "list_ethnicity_candidates_api_prompts_ethnicity_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "scope",
+            "required": false,
+            "schema": {
+              "default": "18+",
+              "title": "Scope",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Ethnicity Candidates",
+        "tags": [
+          "提示词"
+        ]
+      }
+    },
+    "/api/prompts/ethnicity/apply": {
+      "post": {
+        "description": "把选定条目的人物统一成亚洲人（只改【人物面部】与族裔标签）。",
+        "operationId": "apply_ethnicity_api_prompts_ethnicity_apply_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EthnicityApplyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Apply Ethnicity",
+        "tags": [
+          "提示词"
+        ]
+      }
+    },
     "/api/prompts/export": {
       "get": {
         "description": "导出所有提示词为 JSON 文件",
@@ -8520,6 +9074,17 @@
               "default": "",
               "title": "Ids",
               "type": "string"
+            }
+          },
+          {
+            "description": "true=仅收藏, false=仅未收藏, 空=全部",
+            "in": "query",
+            "name": "favorite",
+            "required": false,
+            "schema": {
+              "description": "true=仅收藏, false=仅未收藏, 空=全部",
+              "title": "Favorite",
+              "type": "boolean"
             }
           }
         ],
@@ -8674,6 +9239,17 @@
               "default": "",
               "title": "Content Rating",
               "type": "string"
+            }
+          },
+          {
+            "description": "true=仅收藏, false=仅未收藏, 空=全部",
+            "in": "query",
+            "name": "favorite",
+            "required": false,
+            "schema": {
+              "description": "true=仅收藏, false=仅未收藏, 空=全部",
+              "title": "Favorite",
+              "type": "boolean"
             }
           }
         ],
@@ -8874,6 +9450,17 @@
               "title": "Fragment Kw",
               "type": "string"
             }
+          },
+          {
+            "description": "true=仅收藏, false=仅未收藏, 空=全部",
+            "in": "query",
+            "name": "favorite",
+            "required": false,
+            "schema": {
+              "description": "true=仅收藏, false=仅未收藏, 空=全部",
+              "title": "Favorite",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -9039,7 +9626,7 @@
     },
     "/api/prompts/{prompt_id}/favorite": {
       "post": {
-        "description": "切换提示词收藏状态",
+        "description": "收藏提示词；`favorite` 显式给出时是幂等设置（连点/重试不会来回翻转）。",
         "operationId": "toggle_favorite_api_prompts__prompt_id__favorite_post",
         "parameters": [
           {
@@ -9049,6 +9636,17 @@
             "schema": {
               "title": "Prompt Id",
               "type": "integer"
+            }
+          },
+          {
+            "description": "显式目标状态；不传则兼容旧行为（取反）",
+            "in": "query",
+            "name": "favorite",
+            "required": false,
+            "schema": {
+              "description": "显式目标状态；不传则兼容旧行为（取反）",
+              "title": "Favorite",
+              "type": "boolean"
             }
           }
         ],
@@ -10056,6 +10654,26 @@
           }
         },
         "summary": "Get System Config",
+        "tags": [
+          "系统"
+        ]
+      }
+    },
+    "/api/system/metrics": {
+      "get": {
+        "description": "后台车道的耗时/计数快照（轮询、外呼、SSE、提交线程）。\n\n只读内存里的滚动窗口：不查库、不访问 ComfyUI —— 度量接口自己不能成为负载。\n口径见 `app/services/metrics.py`，名字即契约（`comfy.queue` / `writer.round` …）。",
+        "operationId": "get_system_metrics_api_system_metrics_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get System Metrics",
         "tags": [
           "系统"
         ]

@@ -81,3 +81,61 @@ def test_rotate_backups_never_deletes_manual_restore_points(tmp_path, monkeypatc
     assert sum(1 for p in auto if p.exists()) == 2, "自动备份应按 keep 保留 2 个"
     assert result["removed"] == 1
     assert len(maintenance.list_auto_backups()) == 2
+
+
+def test_merge_subfolder_duplicates_keeps_rich_row_and_moves_relations(api, seed_history):
+    """`a\\b` 与 `a/b` 是同一条记录身份：合并到信息更全的一行，其余软删除。"""
+    from app.models import Category, EntityTag, Image, ImageTag, Tag
+    from app.services import maintenance
+
+    rich = seed_history(
+        filename="dup.png", subfolder="自拍71_20261202\\p1751", job_id=9, prompt_id=3,
+        comfyui_prompt_id="pid-rich", is_favorite=False,
+    )
+    scan = seed_history(
+        filename="dup.png", subfolder="自拍71_20261202/p1751", source="disk_scan",
+        is_favorite=True,
+    )
+    tag_a, tag_b = Tag.create(name="标签A"), Tag.create(name="标签B")
+    cat = Category.create(name="分类A", color="#111111")
+    EntityTag.create(entity_type="image", entity_id=scan.id, tag=tag_a.id)
+    EntityTag.create(entity_type="image", entity_id=rich.id, tag=tag_b.id)
+    ImageTag.create(image=scan.id, tag=tag_a.id)
+    from app.models import ImageCategory
+
+    ImageCategory.create(image=scan.id, category=cat.id)
+
+    preview = maintenance.merge_subfolder_duplicates(dry_run=True)
+    assert preview["duplicate_groups"] == 1
+    assert Image.select().where(Image.is_deleted == False).count() == 2, "预演不得改库"
+
+    result = maintenance.merge_subfolder_duplicates(dry_run=False)
+    assert result["merged"] == 1
+
+    live = list(Image.select().where(Image.is_deleted == False))
+    assert len(live) == 1
+    kept = live[0]
+    assert kept.id == rich.id, "带任务/提示词的行才是保留行"
+    assert kept.subfolder == "自拍71_20261202/p1751", "保留行也要归一成 `/`"
+    assert kept.is_favorite is True, "收藏要跟着合并，不能随被删行消失"
+
+    keeper_tags = {r.tag_id for r in EntityTag.select().where(EntityTag.entity_id == kept.id)}
+    assert keeper_tags == {tag_a.id, tag_b.id}
+    assert ImageTag.select().where(ImageTag.image == kept.id).count() == 1
+    assert ImageCategory.select().where(ImageCategory.image == kept.id).count() == 1
+
+
+def test_merge_subfolder_duplicates_normalizes_single_row_in_place(api, seed_history):
+    """只有一行但带反斜杠时不能删——就地改写成 `/`。"""
+    from app.models import Image
+    from app.services import maintenance
+
+    only = seed_history(filename="solo.png", subfolder="旧组\\p1", job_id=5)
+
+    result = maintenance.merge_subfolder_duplicates(dry_run=False)
+
+    assert result["merged"] == 0
+    assert result["normalized"] == 1
+    row = Image.get(Image.id == only.id)
+    assert row.is_deleted is False
+    assert row.subfolder == "旧组/p1"

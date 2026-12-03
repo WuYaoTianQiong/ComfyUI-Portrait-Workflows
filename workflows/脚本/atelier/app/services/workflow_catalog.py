@@ -199,7 +199,17 @@ def find_default_workflow(include_video: bool = False, scope: str = "all") -> st
     for item in items:
         if "文生图" in item["path"]:
             return item["path"]
-    return items[0]["path"] if items else ""
+    # 名字里没有「文生图」时不能退回「扫描到的第一个」：那可能是一份要喂图的
+    # 编辑 / 换脸 / 参考合成流。新开的入口（画室各页、弹窗）拿到这种默认流后
+    # 直接按提示词出图，会被 ComfyUI 判「缺图」整批失败（2026-12-01 实测：
+    # 默认落到 Flux3Klein_Edit_INT8_1Pass.json，节点 30 LoadImage 报 Invalid image）。
+    # 所以先挑「不占图片槽且能注入提示词」的文生图；一个都没有才退回列表首个。
+    text_to_image = [
+        w for w in items
+        if (w.get("image_slots") or 0) == 0 and (w.get("caps") or {}).get("prompt")
+    ]
+    pool = text_to_image or items
+    return pool[0]["path"] if pool else ""
 
 
 def _path_source(path: Path) -> str:

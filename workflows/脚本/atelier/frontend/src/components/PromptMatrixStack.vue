@@ -61,7 +61,7 @@ function fmtTime(iso: string): string {
 <template>
   <div class="stack">
     <PromptMatrixBoard
-      v-if="matrix.previewCells.length"
+      v-if="matrix.showPreview"
       :plan="matrix.plan"
       :cells="matrix.previewCells"
       :running="false"
@@ -118,7 +118,7 @@ function fmtTime(iso: string): string {
     </section>
 
     <EmptyState
-      v-if="!matrix.batches.length && !matrix.previewCells.length"
+      v-if="!matrix.batches.length && !matrix.showPreview"
       compact
       text="还没有试跑批次"
       hint="粘贴文本点「跑」开始；每次提交追加一个批次，旧批次的进度与结果会保留在这里。"

@@ -41,8 +41,8 @@ interface FragmentItem {
 
 // 组合器有自己的一份工作流，不跟提示词页/换脸页联动
 const { composerWorkflowPath, orientation } = useSettings()
-const quality = useWorkflowQuality(composerWorkflowPath)
-const aspectRatio = useWorkflowAspectRatio(composerWorkflowPath)
+const quality = useWorkflowQuality(composerWorkflowPath, 'composer')
+const aspectRatio = useWorkflowAspectRatio(composerWorkflowPath, 'composer')
 const workflowPath = composerWorkflowPath
 // 'composer' 这个 key 让「最近一次任务」落盘：刷新后结果中心的任务结果页签还能看到它。
 // queue: true —— 提交即放行，任务交给 ComfyUI 排队；否则按钮会一直占用到整批跑完，

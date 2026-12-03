@@ -5,6 +5,14 @@ import { confirmDialog } from '../utils/naive'
 
 const DRAFT_KEY = (id: number) => `pb.draft.${id}`
 
+/** 标签文本拆分：与后端 `services/taxonomy.split_tags` 一致，不拆空格。 */
+export function splitTagText(text: string): string[] {
+  return text
+    .split(/[,，;；]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
 /** 只有这些字段算"用户编辑"；收藏/置顶/评级等元数据变化不应触发脏状态。 */
 const EDITABLE_KEYS: Array<keyof PromptDetail> = [
   'name',
@@ -18,22 +26,43 @@ const EDITABLE_KEYS: Array<keyof PromptDetail> = [
   'seed',
 ]
 
-function editableSnapshot(value: PromptDetail): Partial<PromptDetail> {
-  return {
-    name: value.name,
-    tags: value.tags,
-    prompt: value.prompt,
-    negative_prompt: value.negative_prompt,
-    note: value.note,
-    steps: value.steps,
-    cfg_scale: value.cfg_scale,
-    sampler: value.sampler,
-    seed: value.seed,
+/** 数值字段：空输入与服务端 NULL 是同一种「没设置」。 */
+const NUMERIC_KEYS = new Set<keyof PromptDetail>(['steps', 'cfg_scale', 'seed'])
+
+/**
+ * 把单个字段归一成「语义等价」的形态再做比较。
+ *
+ * 保存成功后服务端会无损改写同一份内容，如果拿原文直接 `===`，会被这些
+ * 写法差异判成"还在编辑"：
+ * - `sync_prompt_tags()` 把标签重拼成 `", "`（前端输入常是 `,` / `，`）；
+ * - 空数值输入框给 `''`，落库是 NULL；
+ * - 输入框的 `'20'` 与接口返回的 `20`。
+ *
+ * 归一化只作用于比较，不写回 draft / 请求体，用户看到的仍是自己输入的原文。
+ */
+function normalizeField(key: keyof PromptDetail, value: unknown): unknown {
+  if (key === 'tags') return canonicalTags(value)
+  if (NUMERIC_KEYS.has(key)) {
+    if (value === '' || value === null || value === undefined) return null
+    const n = Number(value)
+    return Number.isFinite(n) ? n : null
   }
+  // 文本字段：NULL 与空串等价
+  return value == null ? '' : value
+}
+
+function editableSnapshot(value: Partial<PromptDetail>): Partial<PromptDetail> {
+  const snapshot: Partial<PromptDetail> = {}
+  for (const key of EDITABLE_KEYS) {
+    ;(snapshot as Record<string, unknown>)[key] = normalizeField(key, value[key])
+  }
+  return snapshot
 }
 
 function sameEditable(a: Partial<PromptDetail>, b: Partial<PromptDetail>): boolean {
-  return EDITABLE_KEYS.every((key) => a[key] === b[key])
+  const left = editableSnapshot(a)
+  const right = editableSnapshot(b)
+  return EDITABLE_KEYS.every((key) => left[key] === right[key])
 }
 
 function readSavedDraft(id: number): Partial<PromptDetail> | null {
@@ -45,12 +74,9 @@ function readSavedDraft(id: number): Partial<PromptDetail> | null {
   }
 }
 
-/** 标签文本拆分：与后端 `services/taxonomy.split_tags` 一致，不拆空格。 */
-export function splitTagText(text: string): string[] {
-  return text
-    .split(/[,，;；]/)
-    .map((s) => s.trim())
-    .filter(Boolean)
+/** 标签文本拆分结果拼回文本的唯一格式：与后端 `", ".join(names)` 对齐。 */
+function canonicalTags(text: unknown): string {
+  return splitTagText(String(text ?? '')).join(',')
 }
 
 /**
@@ -167,8 +193,9 @@ export function usePromptDraft(
     if (id !== null) localStorage.removeItem(DRAFT_KEY(id))
   }
 
-  function markSaved() {
-    clearSavedDraft(selectedId.value)
+  /** 保存成功：清掉这条的本地草稿。传 id 是为了兼容"保存中用户已切走"的情况。 */
+  function markSaved(id: number | null = selectedId.value) {
+    clearSavedDraft(id)
   }
 
   function revert() {

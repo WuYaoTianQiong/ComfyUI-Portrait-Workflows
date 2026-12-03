@@ -57,8 +57,10 @@ const props = withDefaults(
     initial?: RerunInitial | null
     /** 开在灯箱里面时必须抬一层，否则被查看器盖住。 */
     raised?: boolean
+    /** 本面板还没存过设置时的初值来源：由打开它的页面给（提示词页 / 画廊各一份）。 */
+    fallbackWorkflow?: string
   }>(),
-  { scope: 'trial', initial: null, raised: false },
+  { scope: 'trial', initial: null, raised: false, fallbackWorkflow: '' },
 )
 
 const emit = defineEmits<{
@@ -85,6 +87,9 @@ interface TrialSettings {
   count?: number
   lock?: boolean
   linkArchive?: boolean
+  /** 上次用的统一比例 / 统一分辨率：只是"上次批量写入的值"，不参与提交。 */
+  bulkRatio?: string
+  bulkTier?: string
 }
 
 function readSettings(): TrialSettings {
@@ -99,15 +104,17 @@ function readSettings(): TrialSettings {
 const savedSettings = readSettings()
 
 /** 本面板自己的工作流/方向：改这里不该顺带改掉详情页的单跑默认。 */
-const workflowPath = ref(savedSettings.workflowPath || settings.workflowPath.value)
+const workflowPath = ref(savedSettings.workflowPath || props.fallbackWorkflow)
 const orientation = ref(savedSettings.orientation || settings.orientation.value)
-const { workflows, allWorkflows } = useWorkflows()
+/** 默认值写回本面板自己的那份（试跑 / 重跑各一份），不碰提示词页的键。 */
+const { workflows, allWorkflows } = useWorkflows(workflowPath)
 
 /**
- * 逐流参数的读写句柄：比例/画质都沿用「按工作流记忆」的同一份存储，
+ * 逐流参数的读写句柄：比例/画质沿用「按作用域 + 工作流记忆」的同一份存储，
  * 计划层与逐流行读到的是同一组 ref，改一行只影响那一个工作流。
+ * 作用域取本面板自己的入口（试跑 / 重跑），与提示词页、组合器互不覆盖。
  */
-const flowParams = useMatrixFlowParams()
+const flowParams = useMatrixFlowParams(() => (isRerun.value ? 'rerun' : 'trial'))
 const { overrides: flowOverrides } = flowParams
 
 const { queue, error: runError, submitAndTrack, trackQueued } = useGenerate('prompt-trial', { queue: true })
@@ -130,6 +137,14 @@ const negativeExpanded = ref(Boolean(initialDraft.negative))
 const seedInput = ref(savedSettings.seed ?? '')
 /** rerun 入口没有归档下拉，linkArchive 从一开始就不参与任何判断。 */
 const linkArchive = ref(!isRerun.value && Boolean(savedSettings.linkArchive) && Boolean(props.promptId))
+/**
+ * 统一比例 / 统一分辨率的"上次用的值"：只用于让下拉刷新后还能显示，
+ * 不参与提交（真正提交的是各流自己的记忆）。
+ */
+const bulkRatio = ref(savedSettings.bulkRatio ?? '')
+const bulkTier = ref(savedSettings.bulkTier ?? '')
+const ratioSkips = ref<string[]>([])
+const tierSkips = ref<string[]>([])
 
 /** 文本落盘：关掉弹窗再打开还能接着改，不用重新粘一遍。 */
 watch([promptText, negative], () => {
@@ -203,7 +218,7 @@ function applyInitial(initial: RerunInitial) {
   promptText.value = initial.prompt
   negative.value = initial.negative
   negativeExpanded.value = Boolean(initial.negative)
-  workflowPath.value = initial.workflowPath || settings.workflowPath.value
+  workflowPath.value = initial.workflowPath || props.fallbackWorkflow
   seedInput.value = initial.seed === null ? '' : String(initial.seed)
   matrix.lockSeed = true
   matrix.setCount(initial.count || 1)
@@ -222,18 +237,30 @@ watch(
   () => props.open,
   (open) => {
     if (!open) return
+    // 面板每次打开都核对一次成图是否还在：图可能是在画廊 / 资源管理器里删的，
+    // 删文件不会产生任务事件，不主动核对就会一直显示旧缩略图。
+    matrix.verifySoon()
     if (props.initial) {
       applyInitial(props.initial)
       return
     }
-    if (!workflowPath.value) workflowPath.value = settings.workflowPath.value
+    if (!workflowPath.value) workflowPath.value = props.fallbackWorkflow
   },
   { immediate: true },
 )
 
 /** 面板设置落盘：文本之外的每一项都记，重开弹窗不该回默认。 */
 watch(
-  [workflowPath, orientation, seedInput, () => matrix.count, () => matrix.lockSeed, linkArchive],
+  [
+    workflowPath,
+    orientation,
+    seedInput,
+    () => matrix.count,
+    () => matrix.lockSeed,
+    linkArchive,
+    bulkRatio,
+    bulkTier,
+  ],
   () => {
     try {
       const payload: TrialSettings = {
@@ -243,6 +270,8 @@ watch(
         count: matrix.count,
         lock: matrix.lockSeed,
         linkArchive: linkArchive.value,
+        bulkRatio: bulkRatio.value,
+        bulkTier: bulkTier.value,
       }
       localStorage.setItem(settingsKey.value, JSON.stringify(payload))
     } catch {
@@ -307,10 +336,32 @@ const unionTiers = computed(() => {
   return QUALITY_SCALES.map((tier) => tier.value).filter((value) => set.has(value))
 })
 
-const bulkRatio = ref('')
-const bulkTier = ref('')
-const ratioSkips = ref<string[]>([])
-const tierSkips = ref<string[]>([])
+/**
+ * 统一入口只做「一次写到多个流」，真正落盘的是各流自己的记忆
+ * （`pb.aspectRatio.trial:<path>` / `pb.quality.trial:<path>`）。
+ * 这两个 ref 只记住"上次统一用的值"，让下拉刷新后还能显示出来 ——
+ * 它不参与提交，也不会覆盖逐流微调。
+ */
+/**
+ * 下拉要如实显示：只有「所有勾选流都确实是这个值」才显示统一值，
+ * 否则回空（"未统一，各流各自记忆"）。否则选了 3:2 但某个流不支持时，
+ * 下拉会长期挂着 3:2，与实际提交的比例不符。
+ */
+const bulkRatioShown = computed(() => {
+  if (!bulkRatio.value || !pickedWorkflows.value.length) return bulkRatio.value
+  const allSame = pickedWorkflows.value.every(
+    (wf) => flowParams.flowParamsFor(wf.path).ratio.value === bulkRatio.value,
+  )
+  return allSame ? bulkRatio.value : ''
+})
+
+const bulkTierShown = computed(() => {
+  if (!bulkTier.value || !pickedWorkflows.value.length) return bulkTier.value
+  const allSame = pickedWorkflows.value.every(
+    (wf) => flowParams.flowParamsFor(wf.path).tier.value === bulkTier.value,
+  )
+  return allSame ? bulkTier.value : ''
+})
 
 function shortName(wf: WorkflowRow): string {
   return workflowDisplayName(wf.name).replace(/_/g, ' ')
@@ -579,7 +630,7 @@ async function onCreated(id: number) {
             <label class="mini-field">
               <span>统一比例</span>
               <select
-                :value="bulkRatio"
+                :value="bulkRatioShown"
                 :disabled="!unionRatios.length"
                 :title="unionRatios.length
                   ? '一次设全部；不支持的流保持原值并在下面单独提示'
@@ -593,7 +644,7 @@ async function onCreated(id: number) {
             <label class="mini-field">
               <span>统一分辨率</span>
               <select
-                :value="bulkTier"
+                :value="bulkTierShown"
                 :disabled="!unionTiers.length"
                 :title="unionTiers.length
                   ? '相对倍率；各流实际像素仍不同，不支持的流保持原值并单独提示'
@@ -618,6 +669,7 @@ async function onCreated(id: number) {
                 :key="path"
                 :path="path"
                 :workflows="allWorkflows"
+                :scope="isRerun ? 'rerun' : 'trial'"
               />
             </div>
           </details>

@@ -1,7 +1,6 @@
 import { jobEventsUrl } from '../api/jobs'
+import { TERMINAL_JOB_STATUSES as TERMINAL } from '../api/jobStatus'
 import type { RecipeJobSnapshot } from './recipeModel'
-
-const TERMINAL = new Set(['done', 'error', 'cancelled', 'stopped'])
 
 export class RecipeStreamTimeoutError extends Error {
   constructor(timeoutMs: number) {

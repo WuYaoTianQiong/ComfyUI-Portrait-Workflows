@@ -148,6 +148,7 @@ vi.mock('../api/client', () => ({
         workflows: [
           { path: 'F:/wf.json', name: '主工作流' },
           { path: 'F:/wf-fast.json', name: '快速工作流' },
+          { path: 'F:/wf-edit.json', name: '编辑流', image_slots: 1 },
         ],
         default: 'F:/wf.json',
       }
@@ -164,7 +165,11 @@ vi.mock('../api/client', () => ({
   apiDelete: vi.fn(),
 }))
 
-async function mountModal(selectedIds: number[] = [], lockPromptId: number | null = null) {
+async function mountModal(
+  selectedIds: number[] = [],
+  lockPromptId: number | null = null,
+  workflowPath = 'F:/wf.json',
+) {
   const wrapper = mount(BatchReplaceModal, {
     props: {
       open: true,
@@ -175,7 +180,7 @@ async function mountModal(selectedIds: number[] = [], lockPromptId: number | nul
       fragmentTypes: [],
       fragmentMatch: 'has',
       selectedIds,
-      workflowPath: 'F:/wf.json',
+      workflowPath,
       lockPromptId,
       lockPromptName: lockPromptId !== null ? '锁定的提示词' : '',
     },
@@ -371,13 +376,32 @@ describe('BatchReplaceModal', () => {
 
     await wrapper.find('.wf-trigger').trigger('click')
     const options = wrapper.findAll('.wf-option')
-    expect(options.length).toBe(2)
+    expect(options.length).toBe(3)
     await options.find((o) => o.text().includes('快速工作流'))!.trigger('click')
     expect(wrapper.find('.wf-trigger').text()).toContain('快速工作流')
 
     await button(wrapper, '替换 2 处并出图').trigger('click')
     const payload = wrapper.emitted('submit')![0][0] as { workflowPath: string }
     expect(payload.workflowPath).toBe('F:/wf-fast.json')
+  })
+
+  it('选中要喂图的编辑流时不给提交，并提示换成文生图', async () => {
+    const wrapper = await mountModal()
+    await prepare(wrapper)
+
+    await wrapper.find('.wf-trigger').trigger('click')
+    await wrapper.findAll('.wf-option').find((o) => o.text().includes('编辑流'))!.trigger('click')
+
+    expect(wrapper.text()).toContain('需要输入图片')
+    const submitBtn = wrapper.findAll('button').find((b) => b.classes().includes('primary'))!
+    expect(submitBtn.attributes('disabled')).toBeDefined()
+
+    await submitBtn.trigger('click')
+    expect(wrapper.emitted('submit')).toBeUndefined()
+
+    // 工作流选择是模块级缓存（localStorage.clear 清不掉），还原成主工作流以免污染后续用例
+    await wrapper.find('.wf-trigger').trigger('click')
+    await wrapper.findAll('.wf-option').find((o) => o.text().includes('主工作流'))!.trigger('click')
   })
 
   it('再次打开保留上次的替换清单与各类型的追加策略', async () => {
@@ -445,5 +469,103 @@ describe('BatchReplaceModal', () => {
       .mocked(apiGet)
       .mock.calls.filter(([path]) => String(path).includes('/api/jobs/'))
     expect(jobCalls).toHaveLength(0)
+  })
+
+  it('单条入口没配替换清单也能直接出图，完整提示词可直接编辑', async () => {
+    const wrapper = await mountModal([], 1)
+    expect(wrapper.findAll('.row').length).toBe(1)
+    expect(button(wrapper, '开始出图')).toBeTruthy()
+    expect(wrapper.find('.btn.primary').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('.full-prompt-input').exists()).toBe(true)
+
+    await wrapper.find('.full-prompt-input').setValue('【人物面部】手改后的完整提示词')
+    await wrapper.find('.btn.primary').trigger('click')
+
+    const payload = wrapper.emitted('submit')![0][0] as {
+      types: string[]
+      items: Array<{ promptId: number; seed: number | null; promptOverride: string }>
+    }
+    expect(payload.types).toEqual([])
+    expect(payload.items).toHaveLength(1)
+    expect(payload.items[0].promptId).toBe(1)
+    expect(payload.items[0].promptOverride).toBe('【人物面部】手改后的完整提示词')
+  })
+
+  it('单条入口替换清单没命中时不再因「无差异」被卡住', async () => {
+    const wrapper = await mountModal([], 1)
+    await wrapper.find('.add-type').setValue('画风技术')
+    await flushPromises()
+    await wrapper.find('.content-input').setValue('写实摄影')
+    await flushPromises()
+    await flushPromises()
+
+    // 目标提示词没有【画风技术】，默认策略是跳过 => 没有差异，但仍可出图
+    expect(wrapper.findAll('.row').length).toBe(1)
+    expect(button(wrapper, '开始出图')).toBeTruthy()
+    expect(wrapper.find('.btn.primary').attributes('disabled')).toBeUndefined()
+
+    await wrapper.find('.btn.primary').trigger('click')
+    const payload = wrapper.emitted('submit')![0][0] as {
+      items: Array<{ promptOverride: string }>
+    }
+    expect(payload.items[0].promptOverride).toContain('【人物面部】')
+  })
+
+  it('单条入口三列并排：替换清单 / 完整提示词 / 将发生什么', async () => {
+    const wrapper = await mountModal([], 1)
+    const main = wrapper.find('.main')
+    expect(main.classes()).toContain('main-triple')
+    expect(main.classes()).not.toContain('main-double')
+
+    // 三块是同一级兄弟节点，各自占一列
+    const cols = Array.from(main.element.children).filter((el) => el.tagName === 'SECTION')
+    expect(cols).toHaveLength(3)
+    expect(cols[0].classList.contains('left')).toBe(true)
+    expect(cols[1].classList.contains('prompt-editor')).toBe(true)
+    expect(cols[2].classList.contains('right')).toBe(true)
+    expect(wrapper.find('.prompt-editor .editor-main').exists()).toBe(true)
+    // 单条只有一条，检索/全选那一行工具条不再占用空间
+    expect(wrapper.find('.list-toolbar').exists()).toBe(false)
+
+    // 批量入口没有独立提示词编辑器，退回两列
+    const bulk = await mountModal()
+    expect(bulk.find('.main').classes()).toContain('main-double')
+    expect(bulk.find('.prompt-editor').exists()).toBe(false)
+  })
+
+  it('再次打开同一条提示词时不会因勾选被清空而让主按钮变灰', async () => {
+    const wrapper = await mountModal([], 1)
+    await prepare(wrapper)
+    expect(wrapper.find('.btn.primary').attributes('disabled')).toBeUndefined()
+
+    // 关闭再打开同一条：open watch 清空 selected，但 matchedAll 的 id 串没变
+    await wrapper.setProps({ open: false })
+    await flushPromises()
+    await wrapper.setProps({ open: true })
+    await flushPromises()
+
+    // 重开后应自动重新全选，按钮保持可点
+    expect(wrapper.text()).toContain('已选 1')
+    expect(wrapper.find('.btn.primary').attributes('disabled')).toBeUndefined()
+  })
+
+  it('完整提示词区的手动改写优先于替换结果，并可一键恢复', async () => {
+    const wrapper = await mountModal()
+    await prepare(wrapper)
+    await button(wrapper, '完整提示词').trigger('click')
+    const input = wrapper.find('.full-prompt-input')
+    expect(input.exists()).toBe(true)
+    const replaced = (input.element as HTMLTextAreaElement).value
+    expect(replaced).toContain('【人物身材】\n统一身材，比例自然')
+
+    await input.setValue('手动改过的最终提示词')
+    await button(wrapper, '替换 2 处并出图').trigger('click')
+    const payload = wrapper.emitted('submit')![0][0] as {
+      items: Array<{ promptOverride: string }>
+    }
+    expect(payload.items[0].promptOverride).toBe('手动改过的最终提示词')
+
+    await button(wrapper, '恢复替换结果').trigger('click')
+    expect((wrapper.find('.full-prompt-input').element as HTMLTextAreaElement).value).toBe(replaced)
   })
 })

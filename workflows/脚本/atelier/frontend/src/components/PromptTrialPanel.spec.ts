@@ -343,6 +343,37 @@ describe('PromptTrialPanel 试跑工作台', () => {
     expect([u2.aspect_ratio, u2.quality]).toEqual(['2:3', '0.5x'])
   })
 
+  it('统一比例 / 统一分辨率的选择落盘，刷新后不用重新选', async () => {
+    const store = stubStorage({
+      'pb.trialMatrix': JSON.stringify({ enabled: true, paths: ['/wf/u1.json', '/wf/u2.json'], align: 'native' }),
+    })
+    const wrapper = await mountPanel()
+
+    const selects = wrapper.findAll('.bulk select')
+    await selects[0].setValue('2:3')
+    await selects[1].setValue('1.0x')
+    await flushPromises()
+
+    const saved = JSON.parse(store['pb.trialSettings'])
+    expect(saved.bulkRatio).toBe('2:3')
+    expect(saved.bulkTier).toBe('1.0x')
+    wrapper.unmount()
+  })
+
+  it('统一值与各流实际值不一致时，下拉如实显示"未统一"', async () => {
+    stubStorage({
+      'pb.trialMatrix': JSON.stringify({ enabled: true, paths: ['/wf/u1.json', '/wf/u2.json'], align: 'native' }),
+    })
+    const wrapper = await mountPanel()
+
+    // U2 只有 2:3：统一到 3:2 只有 U1 吃到，下拉不能继续挂着 3:2
+    await wrapper.findAll('.bulk select')[0].setValue('3:2')
+    await flushPromises()
+    expect((wrapper.findAll('.bulk select')[0].element as HTMLSelectElement).value).toBe('')
+    expect(wrapper.findAll('.skip-line').map((n) => n.text()).join('\n')).toContain('U2 文生图 不支持 3:2')
+    wrapper.unmount()
+  })
+
   it('关掉再打开保留张数 / 基准种子 / 同种子开关，不再回默认', async () => {
     const first = await mountPanel()
     // 张数改 4、种子填一个值、关掉同种子锁定

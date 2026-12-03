@@ -5,8 +5,63 @@ import logging
 import math
 import random
 import re
+import threading
 
-from app.services.comfyui_client import get_object_info
+from app.services.comfyui_client import get_object_info, get_object_info_if_cached
+
+#: 线程本地的「object_info 只用缓存」开关。
+#:
+#: `/workflows` 这类列表接口要给每个工作流解析 widget 顺序，而 object_info
+#: 是**同步联网**拉取的（冷启动实测约 3 秒）。它对结果只影响 widget 顺序和
+#: 必填默认值 —— 拿不到就走既有的降级路径（静态表 / 启发式排序 / 不补默认），
+#: 语义上完全允许。所以列表接口把本线程切到这个模式，列表永远不等网络；
+#: 提交出图时仍走完整路径（那次必须保证参数正确）。
+_list_mode = threading.local()
+
+
+class cached_object_info_only:
+    """上下文管理器：本线程内 object_info 只读缓存，绝不联网。
+
+    只影响「**只为了展示**」的解析产物（widget 顺序、切片选项）：拿不到就走
+    既有降级路径。**不影响提交出图**——`ensure_api_format` 补必填默认值时
+    仍然走完整的 `get_object_info()`，见该函数注释里的 400 事故。
+
+    必须是「本线程」而不是全局开关 —— 生成/提交线程可能同时在跑。
+    """
+
+    def __enter__(self):
+        self._prev = getattr(_list_mode, "cached_only", False)
+        _list_mode.cached_only = True
+        return self
+
+    def __exit__(self, *exc):
+        _list_mode.cached_only = self._prev
+        return False
+
+
+class skip_default_prefill:
+    """上下文管理器：本线程内 `ensure_api_format` 不补必填默认值。
+
+    给 `/workflows` 列表用。补默认值只对**提交**有意义；列表只是展示
+    input_count / slots，跳过后既不联网也不需要那份大响应。
+    出图提交必须走完整路径，绝不能带上这个开关。
+    """
+
+    def __enter__(self):
+        self._prev = getattr(_list_mode, "skip_prefill", False)
+        _list_mode.skip_prefill = True
+        return self
+
+    def __exit__(self, *exc):
+        _list_mode.skip_prefill = self._prev
+        return False
+
+
+def _object_info_for_parse() -> dict:
+    """解析期的 object_info：列表模式下绝不联网。"""
+    if getattr(_list_mode, "cached_only", False):
+        return get_object_info_if_cached()
+    return get_object_info()
 from app.services.image_formats import convert_heif_to_png, is_heif
 from app.services.prompt_compiler import compile_for_submission
 from app.services.quality_keys import normalize_quality, quality_scale
@@ -38,7 +93,10 @@ _SAVE_NODE_TYPES = {
 }
 
 # 可注入宽高的空 latent 节点：SD3/Flux2/Z-Image 用各自的类名，宽高字段一致
-_LATENT_NODE_TYPES = {"EmptyLatentImage", "EmptySD3LatentImage", "EmptyFlux2LatentImage"}
+_LATENT_NODE_TYPES = {"EmptyLatentImage", "EmptySD3LatentImage", "EmptyFlux2LatentImage",
+                      # MiniMax H3-Image：条件节点自带 width/height 并直接产出 latent（无 Empty* 节点），
+                      # 尺寸可来自上游 ResolutionSizer（resolver/scale_driven）。
+                      "MiniMaxH3ImageConditioning"}
 
 #: 文本编码器直接产出 latent、且用 `resolution` 控制参考图缩放的节点（Qwen 系）。
 _ENCODER_LATENT_NODES = {"TextEncodeQwenImage21"}
@@ -69,9 +127,23 @@ _loadimage_size_cache: dict[tuple[str, float], tuple[int, int] | None] = {}
 NATIVE_PRESET_RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9")
 NATIVE_RESOLVER_RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9", "21:9")
 
+#: 本机 ResolutionSizer 的比例下拉（精确文案必须与自定义节点一致）。
+#: object_info 冷启动/短暂不可用时用它兜底，避免把 9:16 这类合法参数误判成异常；
+#: 来源：脚本/自定义节点/comfyui_resolution_preset_picker/__init__.py::_ASPECTS
+RESOLUTION_SIZER_RATIO_LABELS = {
+    "1:1": "1:1 (Square)",
+    "2:3": "2:3 (Portrait Photo)",
+    "3:2": "3:2 (Landscape Photo)",
+    "3:4": "3:4 (Portrait Standard)",
+    "4:3": "4:3 (Standard)",
+    "9:16": "9:16 (Portrait Widescreen)",
+    "16:9": "16:9 (Widescreen)",
+    "21:9": "21:9 (Cinematic)",
+}
+
 
 class RatioNotSupported(ValueError):
-    """请求的比例超出工作流安全范围（例如 ZIT 预设链路 + 9:21）。"""
+    """请求的比例/画质超出工作流节点能力（例如 ResolutionSizer 不支持 9:21）。"""
 
 
 def _parse_preset(text: object) -> tuple[int, int, str] | None:
@@ -315,6 +387,8 @@ _TEXT_ENCODE_NODES: dict[str, tuple[str, str | None]] = {
     "TextEncodeQwenImage21": ("prompt", "negative_prompt"),
     "TextEncodeQwenImageEdit": ("prompt", None),
     "TextEncodeQwenImageEditPlus": ("prompt", None),
+    # MiniMax H3-Image：prompt 与 latent 同一个节点；模型无负向（负向走 ConditioningZeroOut）
+    "MiniMaxH3ImageConditioning": ("prompt", None),
 }
 
 
@@ -376,7 +450,7 @@ def _get_combo_options(node_type: str, input_name: str) -> list[str]:
     if key in _combo_options_cache:
         return _combo_options_cache[key]
     try:
-        info = get_object_info().get(node_type, {})
+        info = _object_info_for_parse().get(node_type, {})
         options: list[str] = []
         for group in ("required", "optional"):
             spec = info.get("input", {}).get(group, {}).get(input_name)
@@ -487,7 +561,7 @@ def _get_widget_order(node_type: str) -> list[tuple[str, int]]:
 
     entries: list[tuple[str, int]] = []
     try:
-        nd = get_object_info().get(node_type, {})
+        nd = _object_info_for_parse().get(node_type, {})
         for group in ["required", "optional"]:
             for k, v in nd.get("input", {}).get(group, {}).items():
                 if not isinstance(v, list) or len(v) == 0:
@@ -521,6 +595,13 @@ def _fill_required_defaults(api: dict) -> None:
     ResolutionPresetPicker.base_name），UI 会自动填默认值但不会写回旧 JSON；
     转成 API 后这些字段缺失，/prompt 会直接 400。这里只补 object_info 明确给出
     default 的必填项，不猜链接输入。
+
+    ⚠️ **必须走完整路径 `get_object_info()`，不能跟随 list 模式降级。**
+    这是提交出图的正确性前提：补不上 `aspect_ratio` 这类必填下拉的默认值，
+    ComfyUI 会以 `value_not_in_list: aspect_ratio: None not in [...]` 拒收整个
+    prompt（曾因此让一批任务连续 400）。列表接口想省掉这次联网，应该在
+    `list_workflows` 里用 `prefill_required_defaults=False` 显式跳过补默认值，
+    而不是让"补默认值"本身偷偷降级。
     """
     info = get_object_info()
     if not info:
@@ -564,7 +645,10 @@ def ensure_api_format(workflow: dict) -> dict:
 
     api = _nodes_to_api(workflow["nodes"], link_map)
     api = _expand_subgraphs(workflow, api)
-    _fill_required_defaults(api)
+    # 列表接口只关心展示用的结构，不必为"补必填默认值"去等一次 3 秒的联网；
+    # 提交出图的路径绝不能带这个开关（理由见 _fill_required_defaults 注释）。
+    if not getattr(_list_mode, "skip_prefill", False):
+        _fill_required_defaults(api)
     return api
 
 
@@ -1370,7 +1454,30 @@ def _inject_resolution(api_workflow: dict, prompt_data: dict) -> None:
             _get_combo_options(src.get("class_type", ""), "aspect_ratio"), requested,
         )
         if info.get("scale_driven"):
-            # 倍率型节点：倍率就是离散档位，1:1 写入，不需要吸附/回退
+            # 倍率型节点：比例与画质都是离散枚举。优先用 ComfyUI 的实时选项；
+            # object_info 冷启动/短暂不可用时退回本机 ResolutionSizer 的静态选项，
+            # 避免把 9:16 / 1.0x 这类合法参数误判成"异常"。
+            class_type = src.get("class_type", "")
+            ratio_options = _get_combo_options(class_type, "aspect_ratio")
+            quality_options = _get_combo_options(class_type, "quality")
+            if class_type == "ResolutionSizer":
+                ratio_options = ratio_options or list(RESOLUTION_SIZER_RATIO_LABELS.values())
+                quality_options = quality_options or list(DEFAULT_QUALITY_TIERS)
+            if not ratio_options or not quality_options:
+                raise RatioNotSupported(
+                    f"读不到 {class_type} 的可选比例/画质（ComfyUI object_info 不可用），"
+                    "已阻止提交；请确认 ComfyUI 在线、自定义节点已加载后重试"
+                )
+            if not picked:
+                picked = _pick_ratio_option(ratio_options, requested)
+            if not picked:
+                raise RatioNotSupported(
+                    f"该工作流不支持比例 {requested}；可选：{', '.join(ratio_options)}"
+                )
+            if quality_key not in quality_options:
+                raise RatioNotSupported(
+                    f"该工作流不支持画质 {quality_key}；可选：{', '.join(quality_options)}"
+                )
             src_inputs["aspect_ratio"] = picked
             src_inputs["quality"] = quality_key
             logger.info("分辨率：%s aspect_ratio=%s, quality=%s（原生 %s MiP）",

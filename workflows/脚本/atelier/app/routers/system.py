@@ -14,7 +14,10 @@ from pydantic import BaseModel
 from app.config import settings
 from app.models import GenJob, Image, Prompt, Tag
 from app.schemas import StatsResponse
-from app.services.comfyui_client import get_queue as fetch_queue, is_online
+from app.services.comfyui_client import get_queue_snapshot, is_online
+
+#: 兼容旧名字（既有测试与可能的调用方按 `fetch_queue` 打桩/引用）。
+fetch_queue = get_queue_snapshot
 from app.services.fragment_pool import count_fragments
 from app.services.output_location import OutputLocationError, sanitize_subfolder
 from app.services.paths import _resolve_if_reparse
@@ -138,13 +141,27 @@ def get_system_status():
             "queue_pending": 0,
             "reference_enabled": reference_enabled,
         }
-    queue = fetch_queue()
+    # 队列只用于状态栏显示 running/pending 的条数：用短超时 + 短缓存的快照，
+    # 不再用 30s 超时的实时查询 —— 那会让每 10s 一次的轮询在重负载下卡 4s。
+    queue = get_queue_snapshot()
     return {
         "comfyui": "online",
         "queue_running": len(queue.get("queue_running", [])),
         "queue_pending": len(queue.get("queue_pending", [])),
         "reference_enabled": reference_enabled,
     }
+
+
+@router.get("/system/metrics")
+def get_system_metrics():
+    """后台车道的耗时/计数快照（轮询、外呼、SSE、提交线程）。
+
+    只读内存里的滚动窗口：不查库、不访问 ComfyUI —— 度量接口自己不能成为负载。
+    口径见 `app/services/metrics.py`，名字即契约（`comfy.queue` / `writer.round` …）。
+    """
+    from app.services import metrics
+
+    return metrics.summary()
 
 
 @router.get("/system/config")

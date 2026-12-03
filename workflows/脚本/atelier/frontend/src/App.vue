@@ -111,9 +111,17 @@ function go(key: string) {
   router.push(`/${key}`)
 }
 
-/** 从画廊「跳到提示词」：走真实路由，可深链、可返回。 */
-function jumpToPrompt(promptId: number) {
-  router.push(`/prompt/${promptId}`)
+/**
+ * 从画廊「跳到提示词」：走真实路由，可深链、可返回。
+ *
+ * `returnImage` 是来源图片的文件名：写进 query，提示词页据此提供「返回图片」，
+ * 点击后走画廊已有的 `/gallery?image=` 深链重新打开这张图的灯箱。
+ */
+function jumpToPrompt(promptId: number, returnImage?: string) {
+  router.push({
+    path: `/prompt/${promptId}`,
+    query: returnImage ? { from: 'gallery', image: returnImage } : undefined,
+  })
 }
 </script>
 

@@ -4,12 +4,12 @@ import { useQueryClient } from '@tanstack/vue-query'
 import { apiGet, apiPost, newIdempotencyKey } from '../api/client'
 import { submitBatch, submitRun, submitTextRun } from '../api/runs'
 import { customWorkflowContent } from './useWorkflows'
-import { useJobStream } from './useJobStream'
+import { useJobStream, type JobProgressEvent } from './useJobStream'
 import { useSettings } from './useSettings'
 import { formatApiError } from '../utils/errors'
+import { TERMINAL_JOB_STATUSES as TERMINAL } from '../api/jobStatus'
 import type { JobSnapshot } from '../api/types'
 
-const TERMINAL = new Set(['done', 'error', 'cancelled', 'stopped'])
 const LAST_JOB_PREFIX = 'pb.lastJob'
 /** 队列模式下最多记住多少个任务 id（刷新后按 id 补齐快照）。 */
 const QUEUE_LIMIT = 12
@@ -157,7 +157,28 @@ export function useGenerate(sessionKey = '', options: { queue?: boolean } = {}) 
         busy.value = false
       }
     },
+    onProgress: applyProgress,
+    // 后台巡检/同步发现图有增删：画廊缓存直接失效，别等人手动刷新
+    onImages: () => {
+      queryClient.invalidateQueries({ queryKey: ['history'] })
+    },
   })
+
+  /** 把一帧采样进度就地补到对应的任务上（不重组队列、不触发全量 diff）。 */
+  function applyProgress(event: JobProgressEvent) {
+    const target = queueMode
+      ? queue.value.find((j) => j.id === event.job_id)
+      : job.value && job.value.id === event.job_id
+        ? job.value
+        : undefined
+    if (!target) return
+    const item = target.items?.[0]
+    if (!item) return
+    // 有采样步进就说明它已经在跑：把还没落定的排队态就地纠正，
+    // 否则要等下一次对账（ws 活着时是 5s 后）状态才会从「排队中」变「生成中」。
+    if (!TERMINAL.has(target.status)) target.status = 'running'
+    item.progress = event.progress
+  }
 
   function closeStream() {
     stream.close()
@@ -313,6 +334,7 @@ export function useGenerate(sessionKey = '', options: { queue?: boolean } = {}) 
         output_subfolder: outputSubfolder.value,
       })
       trackSubmitted(result.job_id)
+      return result.job_id
     } catch (e) {
       error.value = formatApiError(e)
       busy.value = false

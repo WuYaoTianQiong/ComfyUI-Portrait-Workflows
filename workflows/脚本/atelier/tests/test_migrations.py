@@ -110,3 +110,70 @@ def test_v5_normalizes_legacy_quality_keys():
 
     _migrate_v5_quality_keys(db)
     assert GenJob.get_by_id(job.id).quality == "1.5x"
+
+def test_v11_removes_dangling_fragments_fk():
+    """指向已删 fragments 表的外键会让任何删除报 `no such table: main.fragments`。
+
+    新库是 create_tables 建的，本来就没有这条外键，所以要手工造一个"历史库"
+    形态：带 fragment_id 外键的 template_fragments，再加一条悬空 prompt_id。
+    """
+    from app.models import (
+        Prompt, Template, _migrate_v11_tf_dangling_fk, db,
+    )
+
+    db.execute_sql("ALTER TABLE template_fragments RENAME TO _tf_real")
+    db.execute_sql(
+        "CREATE TABLE template_fragments ("
+        " id INTEGER NOT NULL PRIMARY KEY,"
+        " template_id INTEGER NOT NULL,"
+        " prompt_id INTEGER,"
+        " fragment_type TEXT NOT NULL,"
+        " cached_content TEXT NOT NULL,"
+        " sort_order INTEGER NOT NULL,"
+        " fragment_id INTEGER,"
+        " FOREIGN KEY (template_id) REFERENCES templates (id),"
+        " FOREIGN KEY (prompt_id) REFERENCES prompts (id),"
+        " FOREIGN KEY (fragment_id) REFERENCES fragments (id))"
+    )
+    tpl = Template.create(name="老模板")
+    prompt = Prompt.create(name="存在的提示词", prompt="【人物面部】x")
+    # 建这种"历史库形态"必须先关外键，否则插入那一刻就撞上悬空外键
+    db.execute_sql("PRAGMA foreign_keys = OFF")
+    try:
+        db.execute_sql(
+            "INSERT INTO template_fragments "
+            "(template_id, prompt_id, fragment_type, cached_content, sort_order, fragment_id) "
+            "VALUES (?,?,?,?,?,?)", (tpl.id, prompt.id, "人物面部", "快照A", 0, None))
+        db.execute_sql(
+            "INSERT INTO template_fragments "
+            "(template_id, prompt_id, fragment_type, cached_content, sort_order, fragment_id) "
+            "VALUES (?,?,?,?,?,?)", (tpl.id, 999999, "姿态动作", "快照B", 1, None))
+    finally:
+        db.execute_sql("PRAGMA foreign_keys = ON")
+
+    fks = [row[2] for row in db.execute_sql("PRAGMA foreign_key_list(template_fragments)")]
+    assert "fragments" in fks, "前置条件：历史库里应有悬空外键"
+
+    try:
+        _migrate_v11_tf_dangling_fk(db)
+
+        fks = [row[2] for row in db.execute_sql("PRAGMA foreign_key_list(template_fragments)")]
+        assert "fragments" not in fks
+        assert set(fks) == {"prompts", "templates"}
+
+        rows = db.execute_sql(
+            "SELECT cached_content, prompt_id FROM template_fragments ORDER BY sort_order"
+        ).fetchall()
+        assert [r[0] for r in rows] == ["快照A", "快照B"], "数据行必须原样保留"
+        assert rows[0][1] == prompt.id
+        assert rows[1][1] is None, "悬空 prompt_id 应被置空，否则搬数据时撞外键"
+
+        # 幂等
+        _migrate_v11_tf_dangling_fk(db)
+
+        # 关键行为：现在删提示词不再报错
+        db.execute_sql("DELETE FROM template_fragments WHERE prompt_id = ?", (prompt.id,))
+        db.execute_sql("DELETE FROM prompts WHERE id = ?", (prompt.id,))
+    finally:
+        db.execute_sql("DROP TABLE template_fragments")
+        db.execute_sql("ALTER TABLE _tf_real RENAME TO template_fragments")

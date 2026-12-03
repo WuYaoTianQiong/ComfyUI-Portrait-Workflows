@@ -223,6 +223,12 @@
   --lh-lg: 1.4;
   --lh-xl: 1.3;
 
+  /* 重复扫描面板语义色（2026-12-03：从组件内联色收敛到这里） */
+  --scan-stale: #d98b2b;
+  --scan-keep-bg: #2f6f4f;
+  --scan-del-bg: #8a3b3b;
+  --scan-low: #e35e5e;
+
   color-scheme: dark;
 }
 

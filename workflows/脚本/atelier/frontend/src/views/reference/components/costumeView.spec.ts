@@ -203,10 +203,10 @@ describe('分页切片（复用姿势库实现）', () => {
   const items = Array.from({ length: 130 }, (_, index) => `c${index}`)
 
   it('服装页转出的分页常量与姿势库一致', () => {
-    expect([...PAGE_SIZES]).toEqual([20, 60, 100, 200])
+    expect([...PAGE_SIZES]).toEqual([20, 60, 100, 200, 1000])
     expect(DEFAULT_PAGE_SIZE).toBe(60)
     expect(normalizePageSize(100)).toBe(100)
-    // pageSize 非法（不在 20/60/100/200 内）回落 60
+    // pageSize 非法（不在 20/60/100/200/1000 内）回落 60
     expect(normalizePageSize(50)).toBe(60)
     expect(normalizePageSize(0)).toBe(60)
     expect(normalizePageSize('bad')).toBe(60)

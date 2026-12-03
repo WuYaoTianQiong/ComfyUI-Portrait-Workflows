@@ -73,6 +73,22 @@ def job_events(
                 except queue.Empty:
                     yield ": ping\n\n"   # 心跳，防中间层掐连接
                     continue
+
+                # 进度帧：易失信息，不带 id（不参与 Last-Event-ID 重放），
+                # 只发 {job_id, progress}，前端就地补到对应格子。
+                if event.get("type") == "progress":
+                    data = event.get("data") or {}
+                    if wanted and data.get("job_id") not in wanted:
+                        continue
+                    yield _sse("progress", data)
+                    continue
+
+                # 图库变更信号：没有 job 维度，订阅了任务的客户端也要知道
+                # （横评格子与画廊都靠它重新核对文件）。
+                if event.get("type") == "images":
+                    yield _sse("images", event.get("data") or {})
+                    continue
+
                 job = event.get("job") or {}
                 if wanted and job.get("id") not in wanted:
                     continue

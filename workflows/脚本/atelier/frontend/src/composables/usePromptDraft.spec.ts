@@ -92,6 +92,52 @@ describe('usePromptDraft', () => {
     expect(promptDraft.dirty.value).toBe(true)
   })
 
+  /**
+   * 保存后被判脏的两种真实来源：
+   * 1. 后端 `sync_prompt_tags()` 把标签重拼成 `", "`（前端输入常是 `,` 或 `，`）；
+   * 2. 空数值输入框给的是 `''`，服务端落库是 NULL。
+   * 两者都是「同一份内容的写法差异」，不是用户编辑。
+   */
+  it('保存后服务端把标签重拼成 ", "，不再判脏', async () => {
+    const current = ref<PromptDetail | undefined>(detail({ tags: '餐厅,女性,蕾丝' }))
+    const selectedId = ref<number | null>(1)
+    const promptDraft = usePromptDraft(current, selectedId)
+    await nextTick()
+    expect(promptDraft.dirty.value).toBe(false)
+
+    current.value = detail({ tags: '餐厅, 女性, 蕾丝' })
+    await nextTick()
+    expect(promptDraft.dirty.value).toBe(false)
+  })
+
+  it('空数值输入框（"")与服务端 NULL 等价，不再判脏', async () => {
+    const current = ref<PromptDetail | undefined>(detail())
+    const selectedId = ref<number | null>(1)
+    const promptDraft = usePromptDraft(current, selectedId)
+    await nextTick()
+
+    promptDraft.draft.value!.steps = '' as unknown as number
+    promptDraft.draft.value!.cfg_scale = '' as unknown as number
+    promptDraft.draft.value!.seed = '' as unknown as number
+    await nextTick()
+    expect(promptDraft.dirty.value).toBe(true)
+
+    current.value = detail({ steps: null, cfg_scale: null, seed: null })
+    await nextTick()
+    expect(promptDraft.dirty.value).toBe(false)
+  })
+
+  it('数字字符串与数字等价（不因类型差异判脏）', async () => {
+    const current = ref<PromptDetail | undefined>(detail())
+    const selectedId = ref<number | null>(1)
+    const promptDraft = usePromptDraft(current, selectedId)
+    await nextTick()
+
+    promptDraft.draft.value!.steps = '20' as unknown as number
+    await nextTick()
+    expect(promptDraft.dirty.value).toBe(false)
+  })
+
   it('800ms 后自动保存可编辑字段，markSaved 清掉本地草稿', async () => {
     vi.useFakeTimers()
     const current = ref<PromptDetail | undefined>(detail())

@@ -53,6 +53,8 @@ const props = defineProps<{
   shotItems: HistoryItem[]
   /** 横评（同一提示词 × 多工作流）的完整状态与动作 */
   matrix: PromptMatrixApi
+  /** 横评逐流参数的存储作用域（提示词页传 prompt），不传则按工作流通用口径。 */
+  flowScope?: string
 }>()
 
 const emit = defineEmits<{
@@ -325,6 +327,7 @@ watch(
             :key="path"
             :path="path"
             :workflows="workflows"
+            :scope="flowScope"
           />
           <p v-if="!matrix.paths.length" class="matrix-flows-empty">
             勾选工作流后，这里逐个设置比例与分辨率。
@@ -365,7 +368,8 @@ watch(
           <button class="btn btn-sm" :disabled="!dirty" @click="emit('revert')">撤销</button>
           <button
             class="btn btn-sm primary"
-            :disabled="!dirty || saving"
+            title="没有改动也允许保存：可用它把当前草稿重新落库，再照常出图"
+            :disabled="saving"
             @click="emit('save')"
           >
             {{ saving ? '保存中…' : '保存' }}

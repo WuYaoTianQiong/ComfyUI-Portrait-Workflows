@@ -28,11 +28,13 @@ from peewee import fn
 
 from app.config import settings
 from app.models import Image, GenJob, db, inherit_prompt_taxonomy
-from app.services.image_store import upsert_image
+from app.services import metrics
+from app.services.image_store import normalize_subfolder, upsert_image
 from app.services.quality_keys import normalize_quality
 from app.services.comfyui_client import (
     delete_queue_items,
     get_history,
+    get_history_for_prompt,
     get_progress,
     get_queue,
     interrupt,
@@ -55,6 +57,10 @@ TERMINAL = {"done", "error", "cancelled", "stopped"}
 # 提交宽限期：任务创建后，条目的 prompt_id 要等 push 完才写回 DB。
 # 批量 160 张的提交循环可能持续几分钟，这期间不能让写者把"还没有 pid"当成失败。
 _SUBMIT_GRACE_SECONDS = 300
+
+#: ws 事件源可用时的对账周期（秒）。即时事件不依赖它，它只负责补漏：
+#: 从 1s 放宽到 5s，ComfyUI 那边少挨 5 倍请求（本机 /queue 单次就要 1s）。
+RECONCILE_INTERVAL = 5.0
 
 
 def _job_age_seconds(job: dict) -> float:
@@ -122,9 +128,84 @@ _lock = threading.RLock()
 # SSE 订阅者：每个连接一个 Queue；满了就丢旧事件，绝不阻塞写者
 _subscribers: list[queue.Queue] = []
 _sub_lock = threading.Lock()
-#: 单调事件序号 + 有界重放日志。前端断线后用 Last-Event-ID 只补缺口。
+#: 事件序号 + 有界重放日志。**只给可重放的事件（job 快照）用**：进度事件是
+#: 易失信息，不占序号也不进日志 —— 否则 10Hz 的进度会把 500 条日志冲干净，
+#: 断线重连就再也补不到真正的任务状态了。
 _event_seq = 0
 _event_log: deque = deque(maxlen=500)
+
+
+# ---------------------------------------------------------------------------
+# pid → job 索引：ws 事件只给 prompt_id，落库/广播都要先换回 job id
+# ---------------------------------------------------------------------------
+
+_pid_index: dict[str, int] = {}
+_pid_index_lock = threading.Lock()
+
+
+def register_pid(pid: str, job_id: int) -> None:
+    """登记 pid 归属（提交写回 pid 时、每轮推进时都会调，幂等）。"""
+    key = str(pid or "")
+    if not key or not job_id:
+        return
+    with _pid_index_lock:
+        _pid_index[key] = int(job_id)
+        # 长期运行不无限增长：超出就丢最早的（它们已是终态，不必再按 pid 找）
+        if len(_pid_index) > 4000:
+            for old in list(_pid_index)[:1000]:
+                _pid_index.pop(old, None)
+
+
+def job_for_pid(pid: str) -> int | None:
+    with _pid_index_lock:
+        return _pid_index.get(str(pid or ""))
+
+
+# ---------------------------------------------------------------------------
+# 即时推进请求：ws 线程只登记，真正的推进仍由 writer_loop 单线程执行
+# ---------------------------------------------------------------------------
+
+_urgent_lock = threading.Lock()
+_urgent: dict[int, str] = {}
+_wake = threading.Event()
+
+
+def request_refresh(job_id: int, pid: str = "") -> None:
+    """请求尽快推进某个任务（ws 说它跑完了 / 失败了）。
+
+    **不在这里写库**：状态推进的唯一写者是 writer_loop，多一个写者就会重新
+    出现「同一张图插两遍、进度互相覆盖」那类老问题。这里只登记 + 叫醒。
+    """
+    if not job_id:
+        return
+    with _urgent_lock:
+        _urgent[int(job_id)] = str(pid or "")
+    _wake.set()
+
+
+def take_urgent(limit: int = 20) -> list[tuple[int, str]]:
+    with _urgent_lock:
+        picked = list(_urgent.items())[:limit]
+        for job_id, _pid in picked:
+            _urgent.pop(job_id, None)
+        if not _urgent:
+            _wake.clear()
+    return picked
+
+
+def urgent_wait(stop_event: threading.Event, timeout: float) -> None:
+    """可被 request_refresh 叫醒、也能及时响应 stop 的等待。
+
+    切成 0.25s 片：关机时不该为了等一个 5s 的对账周期把 join 拖到超时。
+    """
+    deadline = time.monotonic() + max(0.0, timeout)
+    while not stop_event.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        if _wake.wait(min(remaining, 0.25)):
+            _wake.clear()
+            return
 
 
 # ---------------------------------------------------------------------------
@@ -215,6 +296,7 @@ def subscribe(since: int | None = None) -> queue.Queue:
     q: queue.Queue = queue.Queue(maxsize=500)
     with _sub_lock:
         _subscribers.append(q)
+        metrics.set_gauge("sse.subscribers", len(_subscribers))
         if since is not None:
             for event in _event_log:
                 if int(event.get("seq") or 0) <= int(since):
@@ -234,20 +316,34 @@ def unsubscribe(q: queue.Queue) -> None:
     with _sub_lock:
         if q in _subscribers:
             _subscribers.remove(q)
+        metrics.set_gauge("sse.subscribers", len(_subscribers))
+
+
+#: 最近一次 publish 的单调时刻。写者用它做「进度链路沉默」哨兵：
+#: 有活跃任务却长时间没有任何事件，说明链路断了（而不是「没变化」）。
+_last_publish_at = time.monotonic()
+
+
+def last_publish_age() -> float:
+    """距上次发布事件过了多少秒（无活跃任务时无意义）。"""
+    return time.monotonic() - _last_publish_at
 
 
 def publish(job: dict) -> None:
-    global _event_seq
+    global _event_seq, _last_publish_at
     with _sub_lock:
         _event_seq += 1
         event = {"type": "job", "seq": _event_seq, "job": job}
         _event_log.append(event)
         targets = list(_subscribers)
+        _last_publish_at = time.monotonic()
+    metrics.incr("sse.publish")
     for q in targets:
         try:
             q.put_nowait(event)
         except queue.Full:
             # 慢客户端：丢掉最旧的一条，保持流继续
+            metrics.incr("sse.dropped")
             try:
                 q.get_nowait()
                 q.put_nowait(event)
@@ -258,6 +354,50 @@ def publish(job: dict) -> None:
 def subscriber_count() -> int:
     with _sub_lock:
         return len(_subscribers)
+
+
+def publish_images_changed(reason: str = "") -> None:
+    """广播「图库这一堆记录变了」的信号（缺图被标记 / 恢复、后台同步进了新图）。
+
+    图不是任务：它没有 job 快照可发，也不需要重放。前端收到就重取列表即可 ——
+    这是「派生状态有生命周期」的那一半：删除/恢复不该只在用户手动刷新时才可见。
+    """
+    with _sub_lock:
+        targets = list(_subscribers)
+    if not targets:
+        return
+    metrics.incr("sse.images")
+    event = {"type": "images", "data": {"reason": reason}}
+    for q in targets:
+        try:
+            q.put_nowait(event)
+        except queue.Full:
+            pass
+
+
+def publish_progress(job_id: int, progress: dict) -> None:
+    """推一帧采样进度（纯内存，不写库、不占事件序号）。
+
+    为什么要单独一种事件：进度是 10Hz 级的易失信息，走 `publish()` 会让
+    每条都要序列化整个 job、写进重放日志、并在前端触发一次全量 diff。
+    这里只发 `{job_id, progress}`，前端就地补到对应格子上。
+
+    队列满了直接丢：宁可少一帧进度，也不能挤掉还没送达的 job 快照。
+    """
+    global _last_publish_at
+    payload = {"job_id": int(job_id), "progress": progress}
+    with _sub_lock:
+        targets = list(_subscribers)
+        _last_publish_at = time.monotonic()
+    if not targets:
+        return
+    metrics.incr("sse.progress")
+    event = {"type": "progress", "data": payload}
+    for q in targets:
+        try:
+            q.put_nowait(event)
+        except queue.Full:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -310,6 +450,9 @@ def update_job_items(job_id: int, items: list[dict], status: str | None = None):
     """提交阶段（push 完一批 prompt 后）由请求线程调用。"""
     done = sum(1 for i in items if i.get("status") == "done")
     errors = sum(1 for i in items if i.get("status") in ("error", "cancelled"))
+    for item in items:
+        if item.get("comfyui_prompt_id"):
+            register_pid(item["comfyui_prompt_id"], job_id)
     with _lock:
         GenJob.update(
             status=status or "running",
@@ -353,6 +496,9 @@ def update_job_item(
         if item.get("status") in TERMINAL:
             return normalize(row_to_dict(row))
         item.update(fields)
+        if item.get("comfyui_prompt_id"):
+            # 提交线程刚拿到 pid：立刻登记，ws 事件才找得到这个任务
+            register_pid(item["comfyui_prompt_id"], job_id)
         done = sum(1 for i in items if i.get("status") == "done")
         errors = sum(1 for i in items if i.get("status") in ("error", "cancelled"))
         overall = status or _overall_status(items, row.status)
@@ -498,8 +644,14 @@ def fetch_comfy_snapshot() -> ComfySnapshot:
 
     旧实现每个活跃任务各拉一遍 queue/history/progress；20 个任务就是 40-60 req/s。
     writer 每轮只取一次，再分发给所有任务。
+
+    history 只取最近 100 条：`get_history` 的超时按条数缩放（100 条 = 5s，
+    500 条 = 25s），而 500 条的响应体是 MB 级 —— ComfyUI 在跑图时本来就会把
+    HTTP 拖慢，多等的这 20s 全变成前端「进度不动」。活跃任务的最新 pid 一定在
+    最近 100 条里，漏掉的老 pid 由 `_compute` 按 pid 精确补查。
     """
-    qdata = get_queue() or {}
+    with metrics.timed("comfy.queue", budget_ms=1500):
+        qdata = get_queue() or {}
     running: set[str] = set()
     pending: set[str] = set()
     for entry in qdata.get("queue_running", []):
@@ -515,7 +667,8 @@ def fetch_comfy_snapshot() -> ComfySnapshot:
         first = qdata["queue_running"][0]
         if isinstance(first, list) and len(first) > 1:
             current_pid = str(first[1])
-            prog = get_progress()
+            with metrics.timed("comfy.progress", budget_ms=1000):
+                prog = get_progress()
             if prog:
                 progress_data = {
                     "progress": prog.get("progress", 0),
@@ -523,14 +676,42 @@ def fetch_comfy_snapshot() -> ComfySnapshot:
                     "current_node": prog.get("current_node", ""),
                 }
 
+    with metrics.timed("comfy.history", budget_ms=2000):
+        history = get_history(max_items=100) or {}
     return ComfySnapshot(
         queue=qdata,
-        history=get_history(max_items=500) or {},
+        history=history,
         running=running,
         pending=pending,
         progress=progress_data,
         current_pid=current_pid,
     )
+
+
+def _history_error_text(entry: dict) -> str:
+    """从 ComfyUI history 条目里取出执行失败的原因；正常完成返回空串。
+
+    history 条目的形状是 `status.messages = [["execution_error", {...}], ...]`，
+    失败时 `status_str == "error"`。只认这两种信号，避免把「跑完了但没输出图」
+    （例如纯预览工作流）误判成失败。
+    """
+    status = entry.get("status")
+    if not isinstance(status, dict):
+        return ""
+    messages = status.get("messages")
+    if isinstance(messages, list):
+        for pair in messages:
+            if not (isinstance(pair, (list, tuple)) and len(pair) == 2):
+                continue
+            kind, data = pair
+            if kind != "execution_error":
+                continue
+            detail = data if isinstance(data, dict) else {}
+            text = str(detail.get("exception_message") or detail.get("exception_type") or "").strip()
+            return (text[:300] or "生成失败（ComfyUI 报告执行错误）")
+    if status.get("status_str") == "error":
+        return "生成失败（ComfyUI 报告执行错误）"
+    return ""
 
 
 def _compute(job: dict, snapshot: ComfySnapshot | None = None) -> tuple[dict, list[dict]]:
@@ -543,13 +724,25 @@ def _compute(job: dict, snapshot: ComfySnapshot | None = None) -> tuple[dict, li
     hist = dict(snap.history)
 
     all_pids = {item.get("comfyui_prompt_id") for item in items if item.get("comfyui_prompt_id")}
-    miss_pids = {pid for pid in all_pids if pid and pid not in hist}
+    # 每轮顺便补登记 pid → job：ws 事件只带 prompt_id，找不到归属就只能干等下一轮。
+    for pid in all_pids:
+        register_pid(str(pid), job["id"])
+    # 只补查「既不在历史、也不在队列」的 pid。
+    #
+    # 排队 / 运行中的 pid 必然还没进历史，补查只是白跑一次 HTTP（ComfyUI 忙时
+    # 单次 2-5s）。而 `_compute` 是**每个 job 各调一次**的：横评一次提交 8 个 job，
+    # 就变成每轮 8 次串行外呼、单轮 20-40s —— 写者线程被拖住，SSE 上的进度自然
+    # 卡成几十秒一跳。真正需要补查的只有两种：刚跑完但掉出 max_items 窗口、
+    # 以及队列/历史口径短暂不一致。
+    miss_pids = {
+        pid for pid in all_pids
+        if pid and pid not in hist and pid not in running and pid not in pending
+    }
     if miss_pids and len(miss_pids) <= 10:
-        # 未命中的（例如刚提交）逐条精确补查；数量大时放弃，避免拖垮轮询
-        from app.services.comfyui_client import get_history_for_prompt
-
+        # 未命中的（例如刚好在两次快照之间跑完）逐条精确补查；数量大时放弃
         for pid in miss_pids:
-            single = get_history_for_prompt(pid)
+            with metrics.timed("comfy.history_one", budget_ms=1000):
+                single = get_history_for_prompt(pid)
             if single and pid in single:
                 hist[pid] = single[pid]
 
@@ -570,31 +763,42 @@ def _compute(job: dict, snapshot: ComfySnapshot | None = None) -> tuple[dict, li
         iprogress = None
 
         if pid and pid in hist:
-            status = "done"
-            images = []
-            for node_out in hist[pid].get("outputs", {}).values():
-                for img in node_out.get("images", []):
-                    images.append(img)
-            # 过滤掉磁盘上已不存在的图片（ComfyUI 会长期保留已删文件的 history 条目）
-            valid = []
-            for img in images:
-                path = resolve_image_path(
-                    img.get("filename", ""),
-                    img.get("subfolder", "") or "",
-                    img.get("type", "output"),
-                )
-                if path is not None:
-                    valid.append(img)
-                else:
-                    logger.debug("跳过已删除的图片: %s", img.get("filename", ""))
-            item["images"] = valid
-            done_count += 1
-            if prev_status != "done":
-                newly_done.append(item)
-                run_meta_by_pid[pid] = {
-                    **extract_run_params(hist[pid].get("prompt")),
-                    **extract_run_times(hist[pid]),
-                }
+            error_text = _history_error_text(hist[pid])
+            if error_text:
+                # ComfyUI 执行失败**也会**写 history 条目。不区分就会把失败记成
+                # 「已完成但没图」—— 前端只能看到一个空格子，甚至被误判成
+                # 「成图被删」。这里必须按 history 里的 status 分流。
+                status = "error"
+                item["images"] = []
+                if not item.get("error"):
+                    item["error"] = error_text
+                error_count += 1
+            else:
+                status = "done"
+                images = []
+                for node_out in hist[pid].get("outputs", {}).values():
+                    for img in node_out.get("images", []):
+                        images.append(img)
+                # 过滤掉磁盘上已不存在的图片（ComfyUI 会长期保留已删文件的 history 条目）
+                valid = []
+                for img in images:
+                    path = resolve_image_path(
+                        img.get("filename", ""),
+                        img.get("subfolder", "") or "",
+                        img.get("type", "output"),
+                    )
+                    if path is not None:
+                        valid.append(img)
+                    else:
+                        logger.debug("跳过已删除的图片: %s", img.get("filename", ""))
+                item["images"] = valid
+                done_count += 1
+                if prev_status != "done":
+                    newly_done.append(item)
+                    run_meta_by_pid[pid] = {
+                        **extract_run_params(hist[pid].get("prompt")),
+                        **extract_run_times(hist[pid]),
+                    }
         elif pid and pid in running:
             status = "running"
             if pid == current_pid and progress_data:
@@ -754,16 +958,16 @@ def _insert_history_for_item(
     prompt_params_json = json.dumps(pp, ensure_ascii=False)
     for img in images:
         try:
-            captured = captured_at_for_image(
-                img["filename"], img.get("subfolder", ""), img.get("type", "output")
-            )
+            # ComfyUI /history 在 Windows 上给的是反斜杠子目录，入库前统一成 `/`：
+            # 否则唯一索引会把 `a\b` 与磁盘扫描写入的 `a/b` 当成两张图。
+            subfolder = normalize_subfolder(img.get("subfolder", ""))
+            img_type = img.get("type", "output")
+            captured = captured_at_for_image(img["filename"], subfolder, img_type)
             update_fields = {
                 Image.comfyui_prompt_id: comfy_pid,
                 Image.job_id: job_id,
                 Image.prompt_id: prompt_id,
-                Image.view_url: build_view_url(
-                    img["filename"], img.get("subfolder", ""), img.get("type", "output")
-                ),
+                Image.view_url: build_view_url(img["filename"], subfolder, img_type),
                 Image.prompt_params: prompt_params_json,
                 Image.source: "local",
                 Image.is_deleted: False,
@@ -778,11 +982,9 @@ def _insert_history_for_item(
                         "prompt_id": prompt_id,
                         "comfyui_prompt_id": comfy_pid,
                         "filename": img["filename"],
-                        "subfolder": img.get("subfolder", ""),
-                        "img_type": img.get("type", "output"),
-                        "view_url": build_view_url(
-                            img["filename"], img.get("subfolder", ""), img.get("type", "output")
-                        ),
+                        "subfolder": subfolder,
+                        "img_type": img_type,
+                        "view_url": build_view_url(img["filename"], subfolder, img_type),
                         "preview": preview,
                         "prompt_params": prompt_params_json,
                         "captured_at": captured,
@@ -794,18 +996,62 @@ def _insert_history_for_item(
                 nh = Image.get_or_none(
                     (Image.comfyui_prompt_id == comfy_pid)
                     & (Image.filename == img["filename"])
-                    & (Image.subfolder == img.get("subfolder", ""))
-                    & (Image.img_type == img.get("type", "output"))
+                    & (Image.subfolder == subfolder)
+                    & (Image.img_type == img_type)
                 )
                 if nh:
                     # 入库 + 继承分类同一事务：避免"图进了库、分类没继承"的半截状态
                     inherit_prompt_taxonomy(nh.id)
                 # 出图完成即铺缩略图：用户切到画廊时直接命中缓存，不在首屏现解码
-                prewarm_thumbnail(
-                    img["filename"], img.get("subfolder", ""), img.get("type", "output"), 600
-                )
+                prewarm_thumbnail(img["filename"], subfolder, img_type)
         except Exception:
             logger.exception("写入历史失败: %s", img.get("filename"))
+
+
+def refresh_from_pid(job_id: int, pid: str, retries: int = 2) -> dict | None:
+    """按已知 pid 精确推进一个任务 —— ws 说「跑完了」时的快路径。
+
+    只取 `/history/{pid}` 这一条（KB 级、几十毫秒），而不是整份队列+历史的
+    全量快照（实测 1–3 秒）。这就是「完成时刻」从轮询周期级降到百毫秒级的原因。
+
+    多条目 job 不走快路径：其余 pid 既不在队列也不在历史，会被 `_compute`
+    当成「状态未知」逐条补查（最多 10 次外呼），反而更慢 —— 那种任务退回全量快照。
+    """
+    if not pid:
+        return refresh_job(job_id)
+    row = GenJob.get_or_none(GenJob.id == job_id)
+    if row is None:
+        return None
+    job = normalize(row_to_dict(row))
+    if job["status"] in TERMINAL:
+        return job
+    if len(job["items"]) != 1:
+        return refresh_job(job_id)
+
+    entry = None
+    for attempt in range(max(1, retries + 1)):
+        with metrics.timed("comfy.history_one", budget_ms=1000):
+            entry = get_history_for_prompt(pid)
+        if entry and pid in entry:
+            break
+        # ComfyUI 先发 executing(node=null) 再写 history，这里补一次读取；
+        # 仍没有就交给下一轮对账，别在这里死等。
+        if attempt < retries:
+            time.sleep(0.15)
+    if not entry or pid not in entry:
+        metrics.incr("ws.history_miss")
+        return None
+
+    snapshot = ComfySnapshot(
+        queue={},
+        history={pid: entry[pid]},
+        running=set(),
+        pending=set(),
+        progress=None,
+        current_pid=None,
+    )
+    with metrics.timed("job.refresh.direct", budget_ms=500):
+        return refresh_job(job_id, snapshot)
 
 
 def refresh_job(job_id: int, snapshot: ComfySnapshot | None = None) -> dict | None:
@@ -953,46 +1199,49 @@ def refresh_active_jobs(limit: int = 20) -> int:
         .order_by(GenJob.updated_at.asc(), GenJob.id.asc())
         .limit(limit)
     ]
+    metrics.set_gauge("jobs.active", len(ids))
     if not ids:
         return 0
 
-    # 一轮只采集一次 ComfyUI 快照，所有活跃任务共用；无活跃任务时不外呼。
-    snapshot = fetch_comfy_snapshot()
-    for job_id in ids:
-        try:
-            refresh_job(job_id, snapshot)
-        except Exception:
-            logger.exception("刷新任务 %s 失败", job_id)
+    # 这一轮整体的耗时（含快照采集 + 每个任务的落库与发布）。
+    # 它是「进度为什么不动」的第一现场：预算 3s，超了就该去看下面分项。
+    with metrics.timed("writer.round", budget_ms=3000):
+        # 一轮只采集一次 ComfyUI 快照，所有活跃任务共用；无活跃任务时不外呼。
+        snapshot = fetch_comfy_snapshot()
+        for job_id in ids:
+            try:
+                refresh_job(job_id, snapshot)
+            except Exception:
+                logger.exception("刷新任务 %s 失败", job_id)
     return len(ids)
 
 
-def writer_loop(stop_event: threading.Event, interval: float = 1.0,
-                sync_interval: float = 30.0, integrity_interval: float = 600.0) -> None:
-    """后台唯一写者：推进活跃任务 + 定期同步 ComfyUI 历史 + 低频文件完整性巡检。
+def maintenance_loop(stop_event: threading.Event, sync_interval: float = 30.0,
+                     integrity_interval: float = 600.0) -> None:
+    """低频维护：同步 ComfyUI 历史 + 文件完整性巡检。
 
-    这是一个普通线程，不是 async task —— 旧的 job_monitor_loop 在事件循环里
-    跑同步 HTTP/DB，ComfyUI 一慢就会阻塞所有请求。
+    刻意与写者线程分开：`sync_all()` 要拉 history、扫 output、逐张写库，
+    实测单次要 **8 秒**。旧实现把它挂在 1 Hz 的写者循环里，等于每 30 秒
+    让进度停 8 秒 —— 前端看到的就是「试跑进度一阵一阵跳」。
     """
-    logger.info(
-        "任务写者线程已启动（interval=%.1fs, sync=%.0fs, integrity=%.0fs）",
-        interval, sync_interval, integrity_interval,
-    )
     last_sync = 0.0
     # -1e9 保证启动后立刻巡检一次，不用等满一个周期
     last_integrity = -1e9
     while not stop_event.is_set():
-        try:
-            refresh_active_jobs()
-        except Exception:
-            logger.exception("刷新活跃任务失败")
-
         now = time.monotonic()
         if now - last_sync >= sync_interval:
             last_sync = now
             try:
                 from app.routers.images import sync_all
 
-                sync_all()
+                # 预算 5s：实测单次 8s，超了说明 output 变大或 history 变重，
+                # 该考虑给 sync 也做增量（而不是让它继续吃满 8 秒）。
+                with metrics.timed("maint.sync", budget_ms=5000):
+                    added = sync_all()
+                if added:
+                    # 后台扫到新图（例如直接在 ComfyUI 里出的图）也要让前端知道，
+                    # 否则画格里要多等一次手动刷新。
+                    publish_images_changed("sync")
             except Exception:
                 logger.exception("同步 ComfyUI 历史失败")
 
@@ -1001,7 +1250,8 @@ def writer_loop(stop_event: threading.Event, interval: float = 1.0,
             try:
                 from app.services.integrity import scan_missing
 
-                result = scan_missing()
+                with metrics.timed("maint.integrity", budget_ms=30000):
+                    result = scan_missing()
                 if result["marked"] or result["cleared"]:
                     logger.info(
                         "文件完整性巡检：检查 %s 条，新标记缺失 %s 条，恢复 %s 条",
@@ -1010,5 +1260,103 @@ def writer_loop(stop_event: threading.Event, interval: float = 1.0,
             except Exception:
                 logger.exception("文件完整性巡检失败")
 
-        stop_event.wait(interval)
+        # 维护任务的粒度本身很粗，1s 的唤醒足够，也不必和 sync 时长耦合
+        stop_event.wait(1.0)
+
+
+_maintenance_lock = threading.Lock()
+_maintenance_started = False
+
+
+def start_maintenance(stop_event: threading.Event, sync_interval: float = 30.0,
+                      integrity_interval: float = 600.0) -> threading.Thread | None:
+    """启动维护线程（幂等）；返回是否新建。"""
+    global _maintenance_started
+    with _maintenance_lock:
+        if _maintenance_started:
+            return None
+        _maintenance_started = True
+    thread = threading.Thread(
+        target=maintenance_loop,
+        args=(stop_event, sync_interval, integrity_interval),
+        daemon=True,
+        name="job-maintenance",
+    )
+    thread.start()
+    return thread
+
+
+def writer_loop(stop_event: threading.Event, interval: float = 1.0,
+                sync_interval: float = 30.0, integrity_interval: float = 600.0) -> None:
+    """后台唯一写者：只推进活跃任务（同步 / 巡检交给 maintenance_loop）。
+
+    两种推进方式并存：
+    - **即时**：ws 说某个 pid 跑完了 → `request_refresh` 登记 + 叫醒 → 这里用
+      单条 history 精确落库（百毫秒级），不等轮询周期；
+    - **对账**：ws 连着时每 5 秒一次全量快照；ws 不可用时回到 1 秒一次。
+      「慢」只在兜底路径上，正常路径不依赖它。
+
+    这是一个普通线程，不是 async task —— 旧的 job_monitor_loop 在事件循环里
+    跑同步 HTTP/DB，ComfyUI 一慢就会阻塞所有请求。
+    """
+    logger.info(
+        "任务写者线程已启动（interval=%.1fs, sync=%.0fs, integrity=%.0fs）",
+        interval, sync_interval, integrity_interval,
+    )
+    start_maintenance(stop_event, sync_interval, integrity_interval)
+
+    last_summary = time.monotonic()
+    last_sentinel_warn = 0.0
+    #: 这段窗口里有没有任务在跑。没有就不打汇总日志 —— 空闲时段 12 行/小时纯噪音。
+    saw_activity = False
+    while not stop_event.is_set():
+        started = time.monotonic()
+        active = 0
+
+        # 1) 先把 ws 报上来的「这个跑完了」处理掉：一次只有一条 history 要取。
+        urgent = take_urgent()
+        for job_id, pid in urgent:
+            try:
+                refresh_from_pid(job_id, pid)
+                active += 1
+            except Exception:
+                logger.exception("即时推进任务 %s 失败", job_id)
+
+        # 2) 没有即时事件才跑对账轮：有事件时这一轮省掉，避免刚写完又去拉全量快照。
+        if not urgent:
+            try:
+                active = refresh_active_jobs()
+            except Exception:
+                logger.exception("刷新活跃任务失败")
+
+        now = time.monotonic()
+        if active:
+            saw_activity = True
+            # 沉默哨兵：有活跃任务却长时间没有任何事件，说明链路断了（而不是「没变化」）。
+            # 这是本轮五个问题里最难自己冒出来的那一类 —— 让它自己喊。
+            age = last_publish_age()
+            if age > 20 and now - last_sentinel_warn > 60:
+                last_sentinel_warn = now
+                logger.warning(
+                    "进度链路疑似中断：%d 个活跃任务，已 %.0fs 无任务事件（查 ComfyUI 连接与写者线程）",
+                    active, age,
+                )
+        if now - last_summary >= 300:
+            last_summary = now
+            if saw_activity:
+                metrics.log_summary("度量汇总（5min）")
+                saw_activity = False
+
+        # 3) 等待：ws 活着时对账降到 5s（ComfyUI 少挨 5 倍请求），断了立刻回到 1s。
+        #    被 request_refresh 叫醒时提前返回，即时事件不必等满一个周期。
+        elapsed = time.monotonic() - started
+        base = interval
+        try:
+            from app.services import comfy_events
+
+            if comfy_events.is_alive():
+                base = max(interval, RECONCILE_INTERVAL)
+        except Exception:  # noqa: BLE001 —— 事件源出问题就退回快轮询
+            base = interval
+        urgent_wait(stop_event, max(0.2, base - elapsed))
     logger.info("任务写者线程已停止")

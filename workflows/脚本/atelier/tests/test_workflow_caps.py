@@ -9,10 +9,14 @@
 """
 from __future__ import annotations
 
+import pytest
 from PIL import Image as PILImage
 
 from app.config import settings
+from app.services import workflow_parser
 from app.services.workflow_parser import (
+    RatioNotSupported,
+    _inject_resolution,
     _latent_info,
     detect_workflow_caps,
     detect_workflow_params,
@@ -158,6 +162,108 @@ def test_pornmaster_keeps_requested_size_params():
     assert editor_router._resolve_size_params(
         caps, "1.5x", "16:9", "landscape",
     ) == ("1.5x", "16:9", "landscape")
+
+
+# ---------------------------------------------------------------------------
+# ResolutionSizer（倍率型节点）：比例/画质必须命中节点枚举
+# ---------------------------------------------------------------------------
+
+_SIZER_RATIO_OPTIONS = [
+    "1:1 (Square)", "2:3 (Portrait Photo)", "3:2 (Landscape Photo)",
+    "3:4 (Portrait Standard)", "4:3 (Standard)", "9:16 (Portrait Widescreen)",
+    "16:9 (Widescreen)", "21:9 (Cinematic)",
+]
+_SIZER_QUALITY_OPTIONS = [
+    "0.1x", "0.25x", "0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "2.0x",
+]
+
+
+def _sizer_workflow() -> dict:
+    return {
+        "4": {
+            "class_type": "ResolutionSizer",
+            "inputs": {
+                "aspect_ratio": "9:16 (Portrait Widescreen)",
+                "base_megapixels": 2.16,
+                "quality": "1.0x",
+                "multiple": 8,
+            },
+        },
+        "9": {
+            "class_type": "EmptyLatentImage",
+            "inputs": {"width": ["4", 0], "height": ["4", 1], "batch_size": 1},
+        },
+    }
+
+
+def _patch_sizer_options(monkeypatch, ratios=None, qualities=None):
+    ratio_options = _SIZER_RATIO_OPTIONS if ratios is None else ratios
+    quality_options = _SIZER_QUALITY_OPTIONS if qualities is None else qualities
+
+    def fake(node_type: str, input_name: str) -> list[str]:
+        return ratio_options if input_name == "aspect_ratio" else quality_options
+
+    monkeypatch.setattr(workflow_parser, "_get_combo_options", fake)
+
+
+def test_sizer_rejects_unsupported_ratio_instead_of_writing_none(monkeypatch):
+    """节点不支持 9:21 时必须阻断，绝不能把 None 写进 aspect_ratio 触发 400。"""
+    _patch_sizer_options(monkeypatch)
+    workflow = _sizer_workflow()
+
+    with pytest.raises(RatioNotSupported, match="不支持比例 9:21"):
+        _inject_resolution(workflow, {
+            "quality": "1.0x", "aspect_ratio": "9:21", "orientation": "portrait",
+        })
+
+    assert workflow["4"]["inputs"]["aspect_ratio"] == "9:16 (Portrait Widescreen)"
+
+
+def test_sizer_falls_back_to_static_options_when_object_info_unavailable(monkeypatch):
+    """object_info 短暂不可用时，9:16 / 1.0x 必须按节点静态选项正常写入。"""
+    _patch_sizer_options(monkeypatch, ratios=[], qualities=[])
+    workflow = _sizer_workflow()
+
+    _inject_resolution(workflow, {
+        "quality": "1.0x", "aspect_ratio": "9:16", "orientation": "portrait",
+    })
+
+    assert workflow["4"]["inputs"]["aspect_ratio"] == "9:16 (Portrait Widescreen)"
+    assert workflow["4"]["inputs"]["quality"] == "1.0x"
+
+
+def test_sizer_still_blocks_unsupported_ratio_with_static_options(monkeypatch):
+    """静态兜底只解决"读不到选项"，9:21 这种确实不支持的仍要阻断。"""
+    _patch_sizer_options(monkeypatch, ratios=[], qualities=[])
+
+    with pytest.raises(RatioNotSupported, match="不支持比例 9:21"):
+        _inject_resolution(_sizer_workflow(), {
+            "quality": "1.0x", "aspect_ratio": "9:21", "orientation": "portrait",
+        })
+
+
+def test_unknown_scale_node_still_blocks_when_object_info_unavailable(monkeypatch):
+    """未知倍率节点没有静态选项可依赖，object_info 不可用时不能猜。"""
+    _patch_sizer_options(monkeypatch, ratios=[], qualities=[])
+    workflow = _sizer_workflow()
+    workflow["4"]["class_type"] = "ThirdPartySizer"
+
+    with pytest.raises(RatioNotSupported, match="object_info"):
+        _inject_resolution(workflow, {
+            "quality": "1.0x", "aspect_ratio": "9:16", "orientation": "portrait",
+        })
+
+
+def test_sizer_writes_supported_ratio_and_quality(monkeypatch):
+    _patch_sizer_options(monkeypatch)
+    workflow = _sizer_workflow()
+
+    _inject_resolution(workflow, {
+        "quality": "0.5x", "aspect_ratio": "16:9", "orientation": "landscape",
+    })
+
+    assert workflow["4"]["inputs"]["aspect_ratio"] == "16:9 (Widescreen)"
+    assert workflow["4"]["inputs"]["quality"] == "0.5x"
 
 
 def test_workflow_list_exposes_input_count(api):

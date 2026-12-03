@@ -140,6 +140,27 @@ def test_prompt_ids_matches_list_scope(api, seed_prompt):
     assert none == {"ids": [], "total": 0}
 
 
+def test_prompt_favorite_filter(api, seed_prompt):
+    """提示词页的「仅收藏」必须真的过滤，且列表 / ids / full 三个入口同口径。"""
+    fav = seed_prompt(name="收藏的", prompt="【场景环境】收藏")
+    seed_prompt(name="未收藏的", prompt="【场景环境】普通")
+    assert api.post(f"/api/prompts/{fav.id}/favorite").json()["is_favorite"] is True
+
+    listed = api.get("/api/prompts", params={"favorite": "true"}).json()
+    assert [p["id"] for p in listed["prompts"]] == [fav.id]
+    assert listed["total"] == 1
+
+    ids = api.get("/api/prompts/ids", params={"favorite": "true"}).json()
+    assert ids["ids"] == [fav.id]
+
+    full = api.get("/api/prompts/full", params={"favorite": "true"}).json()
+    assert [p["id"] for p in full["items"]] == [fav.id]
+
+    # 不传 favorite 时仍返回全部
+    assert api.get("/api/prompts").json()["total"] == 2
+    assert api.get("/api/prompts", params={"favorite": "false"}).json()["total"] == 1
+
+
 # ---------------------------------------------------------------------------
 # 图片动作
 # ---------------------------------------------------------------------------
@@ -161,6 +182,24 @@ def test_history_item_actions(api, seed_history):
 
     assert api.delete(f"/api/images/{img.id}").status_code == 200
     assert bool(Image.get_by_id(img.id).is_deleted) is True
+
+
+def test_image_favorite_syncs_prompt(api, seed_prompt, seed_history):
+    """收藏图片时可选同步收藏关联提示词；取消收藏图片不反向取消提示词。"""
+    from app.models import Prompt
+
+    prompt = seed_prompt(name="关联提示词")
+    img = seed_history(filename="linked.png", prompt_id=prompt.id)
+
+    res = api.post(f"/api/images/{img.id}/favorite", params={"with_prompt": "true"}).json()
+    assert res["is_favorite"] is True
+    assert res["prompt_favorited"] is True
+    assert Prompt.get_by_id(prompt.id).is_favorite is True
+
+    res2 = api.post(f"/api/images/{img.id}/favorite", params={"with_prompt": "true"}).json()
+    assert res2["is_favorite"] is False
+    assert res2["prompt_favorited"] is False
+    assert Prompt.get_by_id(prompt.id).is_favorite is True
 
 
 def test_history_batch_delete_keeps_prompt_records(api, seed_history):

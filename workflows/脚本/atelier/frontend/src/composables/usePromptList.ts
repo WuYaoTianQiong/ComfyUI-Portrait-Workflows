@@ -17,6 +17,8 @@ export interface PromptListFilters {
   order: Ref<'asc' | 'desc'>
   /** 内容分级（nsfw / pending / safe；空 = 全部） */
   contentRating: Ref<string>
+  /** 只看已收藏提示词 */
+  favoriteOnly: Ref<boolean>
 }
 
 /**
@@ -44,6 +46,7 @@ export function usePromptList(filters: PromptListFilters) {
       sort: filters.sort.value,
       order: filters.order.value,
       content_rating: filters.contentRating.value,
+      favorite: filters.favoriteOnly.value ? true : undefined,
     }
   }
 
@@ -60,6 +63,7 @@ export function usePromptList(filters: PromptListFilters) {
     filters.sort.value,
     filters.order.value,
     filters.contentRating.value,
+    filters.favoriteOnly.value,
   ])
 
   const { data, isFetching, isError, error, refetch } = useQuery({

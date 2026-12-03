@@ -66,3 +66,25 @@ def test_media_timeout_maps_to_504(api, monkeypatch):
     resp = api.get("/api/media/image?filename=x.png")
     assert resp.status_code == 504
     assert "slow" in resp.json()["detail"]
+
+
+def test_media_exists_batch_reports_presence_and_version(api):
+    """横评 / 试跑面板靠这个接口判断成图有没有被删。
+
+    必须一次往返给出「在不在」+「版本」，且文件不在时不能编造 version
+    （前端会把它拼进缩略图 URL 做 cache-busting）。
+    """
+    path = _write("asset-exists.png", b"hello")
+    try:
+        resp = api.post("/api/media/exists", json={"refs": [
+            {"filename": "asset-exists.png"},
+            {"filename": "asset-gone.png"},
+        ]})
+        assert resp.status_code == 200, resp.text
+        items = resp.json()["items"]
+        assert [it["exists"] for it in items] == [True, False]
+        assert items[0]["version"] and items[0]["version"].isdigit()
+        assert items[1]["version"] is None
+        assert items[1]["img_type"] == "output"
+    finally:
+        path.unlink(missing_ok=True)

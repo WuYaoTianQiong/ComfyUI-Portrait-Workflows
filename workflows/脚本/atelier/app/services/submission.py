@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from app.models import GenJob
-from app.services import job_state
+from app.services import job_state, metrics
 from app.services.comfyui_client import delete_queue_items, get_queue, interrupt, push_prompt
 
 logger = logging.getLogger("atelier.submit")
@@ -98,38 +98,40 @@ def _abort_prompt(pid: str) -> None:
 
 def submit_task(task: SubmitTask) -> None:
     """同步处理一个 SubmitTask；测试直接调用它，生产由 worker 调用。"""
-    for index in task.indexes:
-        row = GenJob.get_or_none(GenJob.id == task.job_id)
-        if row is None:
-            break
-        if row.status in ("stopped", "done", "error"):
-            break
-        items = job_state.parse_items(row.items)
-        if index < 0 or index >= len(items):
-            continue
-        if items[index].get("status") in ("done", "error", "cancelled", "stopped"):
-            continue
-        try:
-            api_wf = task.prepare(index)
-            result = push_prompt(api_wf)
-            pid = str(result.get("prompt_id", "") or "")
-            if not pid:
-                raise RuntimeError("ComfyUI 未返回 prompt_id")
-            snapshot = job_state.update_job_item(task.job_id, index, {
-                "comfyui_prompt_id": pid,
-                "status": "submitted",
-            })
-            # 取消与 push 并发：用户可能刚好在这几毫秒里点了取消，此时 pid
-            # 还没落库，cancel_job 找不到它。push 后必须再确认一次并主动撤回。
-            if _item_cancelled(snapshot, index):
-                _abort_prompt(pid)
+    # 提交线程是串行的：这里慢多少，后面排队的任务就晚多少。
+    with metrics.timed("submit.task", budget_ms=5000):
+        for index in task.indexes:
+            row = GenJob.get_or_none(GenJob.id == task.job_id)
+            if row is None:
+                break
+            if row.status in ("stopped", "done", "error"):
+                break
+            items = job_state.parse_items(row.items)
+            if index < 0 or index >= len(items):
                 continue
-        except Exception as e:
-            logger.exception("提交任务 %s 第 %s 条失败", task.job_id, index)
-            job_state.update_job_item(task.job_id, index, {
-                "status": "error",
-                "error": str(e),
-            })
+            if items[index].get("status") in ("done", "error", "cancelled", "stopped"):
+                continue
+            try:
+                api_wf = task.prepare(index)
+                result = push_prompt(api_wf)
+                pid = str(result.get("prompt_id", "") or "")
+                if not pid:
+                    raise RuntimeError("ComfyUI 未返回 prompt_id")
+                snapshot = job_state.update_job_item(task.job_id, index, {
+                    "comfyui_prompt_id": pid,
+                    "status": "submitted",
+                })
+                # 取消与 push 并发：用户可能刚好在这几毫秒里点了取消，此时 pid
+                # 还没落库，cancel_job 找不到它。push 后必须再确认一次并主动撤回。
+                if _item_cancelled(snapshot, index):
+                    _abort_prompt(pid)
+                    continue
+            except Exception as e:
+                logger.exception("提交任务 %s 第 %s 条失败", task.job_id, index)
+                job_state.update_job_item(task.job_id, index, {
+                    "status": "error",
+                    "error": str(e),
+                })
     job_state.finish_submission(task.job_id)
 
 

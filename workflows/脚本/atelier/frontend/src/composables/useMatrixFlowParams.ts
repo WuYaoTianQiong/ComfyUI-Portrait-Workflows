@@ -8,11 +8,16 @@ import type { MatrixFlowOverride } from './useWorkflowMatrix'
 /**
  * 横评的逐流参数读写句柄。
  *
- * 比例 / 画质沿用「按工作流记忆」的同一份存储（`pb.aspectRatio:<path>`、
- * `pb.quality:<path>`）：逐流参数行负责写，计划层通过 `overrides(paths)` 读。
+ * 比例 / 画质沿用「按作用域 + 工作流记忆」的同一份存储（`pb.aspectRatio.<scope>:<path>`、
+ * `pb.quality.<scope>:<path>`）：逐流参数行负责写，计划层通过 `overrides(paths)` 读。
  * 两边按路径缓存同一组 ref，改一行只影响那一个工作流。
+ *
+ * `scope` 由调用方给（详情页横评传 `prompt`，试片面板传自己的入口名），
+ * 这样横评调好的档位不会串到别的页面。
  */
-export function useMatrixFlowParams() {
+export function useMatrixFlowParams(
+  scope?: string | (() => string | undefined),
+) {
   const cache = new Map<
     string,
     { ratio: WritableComputedRef<string>; tier: WritableComputedRef<string> }
@@ -22,7 +27,10 @@ export function useMatrixFlowParams() {
     let hit = cache.get(path)
     if (!hit) {
       const pathRef = computed(() => path)
-      hit = { ratio: useWorkflowAspectRatio(pathRef), tier: useWorkflowQuality(pathRef) }
+      hit = {
+        ratio: useWorkflowAspectRatio(pathRef, scope),
+        tier: useWorkflowQuality(pathRef, scope),
+      }
       cache.set(path, hit)
     }
     return hit

@@ -17,6 +17,8 @@ defineProps<{
   density: 'standard' | 'compact'
   skeletonCount: number
   selected: Set<number>
+  /** 收藏请求提交中的图片 id：按钮临时禁用，避免连点。 */
+  favoritePending?: number[]
 }>()
 
 const emit = defineEmits<{
@@ -25,7 +27,14 @@ const emit = defineEmits<{
   favorite: [id: number]
   locate: [item: HistoryItem]
   'copy-filename': [name: string]
+  /** 右击卡片：位置是视口坐标，交给 ContextMenu 定位 */
+  'context-menu': [payload: { item: HistoryItem; index: number; x: number; y: number }]
 }>()
+
+/** 右击：preventDefault 掉系统菜单，stop 掉卡片自身其它监听。 */
+function onContextMenu(item: HistoryItem, index: number, event: MouseEvent) {
+  emit('context-menu', { item, index, x: event.clientX, y: event.clientY })
+}
 
 /** 替换碎片出图的图片不挂原提示词，卡片上给一个轻量标记。 */
 function isBatchReplace(item: HistoryItem): boolean {
@@ -63,6 +72,7 @@ function isBatchReplace(item: HistoryItem): boolean {
       :class="{ missing: item.missing, picked: selected.has(item.id) }"
       :title="item.missing ? '磁盘上找不到这个文件（勾选「只看文件缺失」可批量清理记录）' : item.filename"
       @click="emit('open', index)"
+      @contextmenu.prevent.stop="onContextMenu(item, index, $event)"
     >
       <div class="thumb">
         <img :src="thumbnailUrl(item)" :alt="item.filename" loading="lazy" />
@@ -74,12 +84,12 @@ function isBatchReplace(item: HistoryItem): boolean {
         <span
           v-if="item.content_rating === 'nsfw'"
           class="badge-rating is-nsfw"
-          title="内容分级 18+：可在批量处理面板里改成安全"
+          title="内容分级 18+：右键可改成安全 / 待确认"
         >18+</span>
         <span
           v-else-if="item.content_rating === 'pending'"
           class="badge-rating is-pending"
-          title="来源提示词命中敏感关键词但未确认：安全模式同样隐藏，确认后可放行"
+          title="待确认：或来自敏感关键词，或人工挂起。安全模式同样隐藏，右键可确认放行"
         >待确认</span>
         <span v-if="selected.has(item.id)" class="check-mark" aria-hidden="true">✓</span>
       </div>
@@ -106,12 +116,23 @@ function isBatchReplace(item: HistoryItem): boolean {
         </button>
 
         <button
-          class="btn btn-sm fav"
+          class="btn fav"
           :class="{ on: item.is_favorite }"
-          title="收藏"
+          :aria-pressed="item.is_favorite"
+          :aria-label="item.is_favorite ? '取消收藏' : '收藏'"
+          :title="item.is_favorite ? '取消收藏' : '收藏'"
+          :disabled="favoritePending?.includes(item.id)"
           @click.stop="emit('favorite', item.id)"
         >
-          {{ item.is_favorite ? '★ 已收藏' : '☆ 收藏' }}
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path
+              d="M12 3.6l2.47 5.01 5.53.8-4 3.9.94 5.5L12 16.2l-4.94 2.6.94-5.5-4-3.9 5.53-.8z"
+              :fill="item.is_favorite ? 'currentColor' : 'none'"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linejoin="round"
+            />
+          </svg>
         </button>
 
         <button
@@ -237,9 +258,36 @@ function isBatchReplace(item: HistoryItem): boolean {
   color: var(--on-primary-soft);
 }
 
+/* 星标：32px 命中区 + 20px 图标；未收藏=灰描边空心，已收藏=金色实心+金底。
+   旧实现是 11px 的 "☆ 收藏" 文本，点偏就会落到卡片上打开灯箱。 */
+.fav {
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  color: var(--muted);
+}
+
+.fav svg {
+  transition: transform var(--dur-fast) var(--ease);
+}
+
+.fav:hover {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+.fav:hover svg {
+  transform: scale(1.08);
+}
+
 .fav.on {
   border-color: var(--warn);
   color: var(--warn);
+  background: rgba(245, 158, 11, 0.16);
 }
 
 .badge-missing {

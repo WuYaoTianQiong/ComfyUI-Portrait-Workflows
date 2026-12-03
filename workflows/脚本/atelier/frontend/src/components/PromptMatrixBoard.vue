@@ -108,6 +108,19 @@ function statusText(cell: MatrixCell): string {
   return ''
 }
 
+/** 进度条百分比；没有进度（刚入队 / 换模型阶段）时不显示。 */
+function progressPct(cell: MatrixCell): number {
+  const p = cell.progress
+  if (!p || !p.max) return 0
+  return Math.max(0, Math.min(100, Math.round((p.value / p.max) * 100)))
+}
+
+function progressText(cell: MatrixCell): string {
+  const p = cell.progress
+  if (!p || !p.max) return ''
+  return `${p.value} / ${p.max} 步`
+}
+
 /** 预览格还没定种子（提交时才落定），不要显示成 0 / 1 这种假值。 */
 function seedText(cell: MatrixCell | undefined): string {
   if (!cell) return '—'
@@ -209,8 +222,9 @@ function fallbackReason(row: MatrixPlan['usable'][number]): string {
               <template v-if="cell && cell.status === 'done' && cell.image">
                 <button class="cell-shot" type="button" :title="cell.image.filename" @click="openImage(cell)">
                   <img
-                    :src="thumbnailUrl(cell.image, 400)"
+                    :src="thumbnailUrl(cell.image)"
                     :alt="`${plan.usable[i].shortName} 第 ${n + 1} 张`"
+                    decoding="async"
                     loading="lazy"
                   />
                 </button>
@@ -247,11 +261,27 @@ function fallbackReason(row: MatrixPlan['usable'][number]): string {
                 <button class="btn btn-sm" type="button" @click="emit('retry', cell.key)">重试这一格</button>
               </div>
 
+              <div v-else-if="cell && cell.status === 'gone'" class="cell-state gone">
+                <span class="state-title">成图已删除</span>
+                <span class="state-detail">{{ cell.error || '图片文件已不在磁盘上' }}</span>
+                <button class="btn btn-sm" type="button" @click="emit('rerun', [cell.key])">重新生成</button>
+              </div>
+
+              <div v-else-if="cell && cell.status === 'done'" class="cell-state busy">
+                <span class="spinner" aria-hidden="true" />
+                <span class="state-title">成图读取中…</span>
+                <span class="state-detail">任务已完成，正在回填图片</span>
+              </div>
+
               <div v-else-if="cell && (cell.status === 'queued' || cell.status === 'running')" class="cell-state busy">
                 <span class="spinner" aria-hidden="true" />
                 <span class="state-title">{{ statusText(cell) }}</span>
                 <span class="state-detail">种子 {{ seedText(cell) }}</span>
                 <span v-if="cell.jobId" class="state-detail">任务 #{{ cell.jobId }}</span>
+                <span v-if="progressText(cell)" class="progress">
+                  <span class="progress-track"><span class="progress-fill" :style="{ width: `${progressPct(cell)}%` }" /></span>
+                  <span class="progress-num">{{ progressText(cell) }}</span>
+                </span>
               </div>
 
               <div v-else-if="cell" class="cell-state idle">
@@ -482,6 +512,17 @@ function fallbackReason(row: MatrixPlan['usable'][number]): string {
   border-color: var(--danger);
 }
 
+/* 成图被删：任务本身没失败，用虚线中性色，别和「生成失败」混成一片红 */
+.cell.gone {
+  border-style: dashed;
+  border-color: var(--border-strong);
+  background: var(--panel);
+}
+
+.cell-state.gone .state-title {
+  color: var(--muted);
+}
+
 .cell-shot {
   flex: 1 1 auto;
   min-height: 0;
@@ -607,6 +648,39 @@ function fallbackReason(row: MatrixPlan['usable'][number]): string {
   border-top-color: var(--primary);
   border-radius: 50%;
   animation: matrix-spin 0.9s linear infinite;
+}
+
+/* 采样进度：状态文字不变时，数字在动才说明「没卡住」 */
+.progress {
+  display: flex;
+  align-items: center;
+  gap: var(--gap-xs);
+  width: 100%;
+  max-width: 220px;
+  margin-top: 2px;
+}
+
+.progress-track {
+  flex: 1 1 auto;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--panel-3);
+}
+
+.progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--primary);
+  transition: width 0.3s linear;
+}
+
+.progress-num {
+  flex: none;
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
 }
 
 @keyframes matrix-spin {

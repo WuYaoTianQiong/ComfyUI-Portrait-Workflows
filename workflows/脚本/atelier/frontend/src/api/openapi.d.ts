@@ -706,6 +706,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/images/rating": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Set Images Rating
+         * @description 把选中图片设为 18+ / 待确认 / 安全，并同步到来源提示词。
+         *
+         *     分级是派生的（图片覆盖 > 来源提示词 > 安全），只改图片覆盖会出现
+         *     "图上 18+、提示词页还是安全"的两套账，所以默认把同一分级写给来源提示词。
+         *     注意该提示词下的其它图片会一起变（它们继承提示词分级）。
+         */
+        post: operations["set_images_rating_api_images_rating_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/images/reveal": {
         parameters: {
             query?: never;
@@ -758,14 +782,18 @@ export interface paths {
         put?: never;
         /**
          * Sync History Light
-         * @description 轻量增量同步：画廊刷新/挂载时调用，只返回新增条数，不拉列表。
+         * @description 轻量增量同步：画廊刷新/手动点「刷新」时调用，只返回新增条数。
          *
          *     刷新页面本身不触发任何扫描，旧实现只能等 writer 每 30 秒扫一次盘，外部
          *     ComfyUI 出的图最多要等半分钟才出现。这里让刷新动作显式跑一次增量扫描
          *     （目录 mtime 缓存命中时很快），前端再按 `added` 决定是否重拉列表。
          *
-         *     不复用 `/images/sync`：那条是强制全量扫描并返回 500 条列表（实测约 1s），
-         *     挂在每次页面加载上太重，也会让前端多做一次无意义的列表解析。
+         *     **节流**：一次真扫里 `_sync_comfyui_history` 要拉 ComfyUI 的 /history，
+         *     实测约 1.2s —— 连点刷新就是在白白重复这 1.2s。因此
+         *     `_LIGHT_SYNC_MIN_INTERVAL` 秒内直接返回上次结果（`throttled=true`）；
+         *     想强制真扫就带 `force=true`（「重新扫描」按钮走这条）。
+         *
+         *     不复用 `/images/sync`：那条是强制全量扫描并返回 500 条列表，挂在刷新上太重。
          */
         post: operations["sync_history_light_api_images_sync_light_post"];
         delete?: never;
@@ -898,7 +926,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Toggle Favorite */
+        /**
+         * Toggle Favorite
+         * @description 收藏图片；`favorite` 显式给出时是幂等设置（连点/重试不会来回翻转）。
+         *
+         *     `with_prompt=true` 且图片有关联提示词时，一并设为已收藏。
+         */
         post: operations["toggle_favorite_api_images__item_id__favorite_post"];
         delete?: never;
         options?: never;
@@ -1089,6 +1122,33 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/media/exists": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check Images Exist
+         * @description 批量核对图片文件是否还在（供横评 / 试跑面板做「已被删除」状态同步）。
+         *
+         *     为什么不用列表接口：试跑出的图不一定已经入库，去 `/api/images` 搜「同名」
+         *     既可能搜不到（误判删除），也要付一次分页查询；这里只做路径解析 + stat，
+         *     不发任何对 ComfyUI 的请求，几百个引用一次往返就够。
+         *
+         *     `version` 取源文件 st_mtime_ns：前端拿它当缩略图的 cache-busting 版本，
+         *     "同名覆盖"也会换 URL，不会一直显示旧图。
+         */
+        post: operations["check_images_exist_api_media_exists_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/media/image": {
         parameters: {
             query?: never;
@@ -1221,6 +1281,133 @@ export interface paths {
          * @description 只编译、不出图：返回实际会提交的正向/负向与改写说明。
          */
         post: operations["compile_prompt_preview_api_prompts_compile_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/prompts/duplicates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Duplicate Groups
+         * @description 读**上次查重结果**（不重新计算）。
+         *
+         *     判重是 O(n²) 级的全库比较，绝不能挂在页面加载上。这里只读
+         *     `prompt_dup_scans` 里最后一次成功的结果；库已变动或从未扫过时返回
+         *     `stale=true`，前端提示「点查重」。
+         */
+        get: operations["list_duplicate_groups_api_prompts_duplicates_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/prompts/duplicates/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Delete Duplicate Prompts
+         * @description 删除指定的重复条目（只解除出图关联，不删图、不删模板）。
+         */
+        post: operations["delete_duplicate_prompts_api_prompts_duplicates_delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/prompts/duplicates/scan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start Duplicate Scan
+         * @description 手动触发查重：登记任务后立刻返回，计算在后台线程里跑。
+         */
+        post: operations["start_duplicate_scan_api_prompts_duplicates_scan_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/prompts/duplicates/scan/{scan_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Duplicate Scan
+         * @description 轮询某次查重的进度 / 结果。
+         */
+        get: operations["get_duplicate_scan_api_prompts_duplicates_scan__scan_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/prompts/ethnicity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Ethnicity Candidates
+         * @description 列出需要统一成亚洲人的条目（只读）。
+         *
+         *     `notes` 是即将做的修改说明；`face_before` / `face_after` 给出片段对比，
+         *     前端可以直接做 diff 展示。
+         */
+        get: operations["list_ethnicity_candidates_api_prompts_ethnicity_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/prompts/ethnicity/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply Ethnicity
+         * @description 把选定条目的人物统一成亚洲人（只改【人物面部】与族裔标签）。
+         */
+        post: operations["apply_ethnicity_api_prompts_ethnicity_apply_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1381,7 +1568,7 @@ export interface paths {
         put?: never;
         /**
          * Toggle Favorite
-         * @description 切换提示词收藏状态
+         * @description 收藏提示词；`favorite` 显式给出时是幂等设置（连点/重试不会来回翻转）。
          */
         post: operations["toggle_favorite_api_prompts__prompt_id__favorite_post"];
         delete?: never;
@@ -1763,6 +1950,29 @@ export interface paths {
          * @description 返回默认工作流和数据库路径等配置
          */
         get: operations["get_system_config_api_system_config_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/system/metrics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get System Metrics
+         * @description 后台车道的耗时/计数快照（轮询、外呼、SSE、提交线程）。
+         *
+         *     只读内存里的滚动窗口：不查库、不访问 ComfyUI —— 度量接口自己不能成为负载。
+         *     口径见 `app/services/metrics.py`，名字即契约（`comfy.queue` / `writer.round` …）。
+         */
+        get: operations["get_system_metrics_api_system_metrics_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2535,6 +2745,33 @@ export interface components {
              */
             parent: string;
         };
+        /** DeleteDuplicatesRequest */
+        DeleteDuplicatesRequest: {
+            /**
+             * Dry Run
+             * @default false
+             */
+            dry_run: boolean;
+            /** Ids */
+            ids?: number[];
+        };
+        /** EthnicityApplyItem */
+        EthnicityApplyItem: {
+            /** Id */
+            id: number;
+            /** Updated At */
+            updated_at?: string | null;
+        };
+        /** EthnicityApplyRequest */
+        EthnicityApplyRequest: {
+            /**
+             * Dry Run
+             * @default false
+             */
+            dry_run: boolean;
+            /** Items */
+            items?: components["schemas"]["EthnicityApplyItem"][];
+        };
         /** FaceswapRequest */
         FaceswapRequest: {
             /**
@@ -2953,6 +3190,47 @@ export interface components {
             /** Width */
             width?: number | null;
         };
+        /** ImageExistsRequest */
+        ImageExistsRequest: {
+            /** Refs */
+            refs: components["schemas"]["ImageRefIn"][];
+        };
+        /**
+         * ImageRatingRequest
+         * @description 批量设置图片分级；`rating=""` = 清除覆盖，回落到派生口径。
+         */
+        ImageRatingRequest: {
+            /**
+             * Ids
+             * @default []
+             */
+            ids: number[];
+            /**
+             * Rating
+             * @default
+             */
+            rating: string;
+            /**
+             * Sync Prompt
+             * @default true
+             */
+            sync_prompt: boolean;
+        };
+        /** ImageRefIn */
+        ImageRefIn: {
+            /** Filename */
+            filename: string;
+            /**
+             * Img Type
+             * @default output
+             */
+            img_type: string;
+            /**
+             * Subfolder
+             * @default
+             */
+            subfolder: string;
+        };
         /**
          * ImageRunInfo
          * @description 一次出图的完整上下文：来自任务行 + 参数快照 + ComfyUI history/PNG 元数据。
@@ -3058,6 +3336,7 @@ export interface components {
             images?: components["schemas"]["JobImage"][];
             /** Orientation */
             orientation?: string | null;
+            progress?: components["schemas"]["JobProgress"] | null;
             /** Prompt Id */
             prompt_id?: number | null;
             /** Prompt Preview */
@@ -3075,6 +3354,30 @@ export interface components {
         JobListResponse: {
             /** Jobs */
             jobs?: components["schemas"]["JobSnapshot"][];
+        };
+        /**
+         * JobProgress
+         * @description 采样进度：只有「当前正在跑」的那个条目会带，其余为空。
+         *
+         *     前端横评格子在「生成中」时显示 `progress / max`，状态文字不变时
+         *     数字在动，用户才能确认任务没有卡住。
+         */
+        JobProgress: {
+            /**
+             * Current Node
+             * @default
+             */
+            current_node: string;
+            /**
+             * Max
+             * @default 0
+             */
+            max: number;
+            /**
+             * Progress
+             * @default 0
+             */
+            progress: number;
         };
         /** JobSnapshot */
         JobSnapshot: {
@@ -4231,6 +4534,19 @@ export interface components {
              */
             workflow_path: string;
         };
+        /** ScanRequest */
+        ScanRequest: {
+            /**
+             * Force
+             * @default false
+             */
+            force: boolean;
+            /**
+             * Scope
+             * @default 18+
+             */
+            scope: string;
+        };
         /** StatsResponse */
         StatsResponse: {
             /**
@@ -4643,7 +4959,7 @@ export interface operations {
             query?: {
                 /** @description pose / prompt / image / workflow；空 = 全部 */
                 asset_type?: string;
-                /** @description nsfw / safe；空 = 全部 */
+                /** @description nsfw / safe / pending；空 = 全部 */
                 rating?: string;
                 limit?: number;
                 offset?: number;
@@ -5863,6 +6179,39 @@ export interface operations {
             };
         };
     };
+    set_images_rating_api_images_rating_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImageRatingRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     reveal_image_ref_api_images_reveal_post: {
         parameters: {
             query?: never;
@@ -5960,7 +6309,10 @@ export interface operations {
     };
     sync_history_light_api_images_sync_light_post: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description true=跳过节流，立即真扫 */
+                force?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -5974,6 +6326,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -6210,7 +6571,11 @@ export interface operations {
     };
     toggle_favorite_api_images__item_id__favorite_post: {
         parameters: {
-            query?: never;
+            query?: {
+                with_prompt?: boolean;
+                /** @description 显式目标状态；不传则兼容旧行为（取反） */
+                favorite?: boolean;
+            };
             header?: never;
             path: {
                 item_id: number;
@@ -6589,6 +6954,39 @@ export interface operations {
             };
         };
     };
+    check_images_exist_api_media_exists_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImageExistsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     proxy_image_api_media_image_get: {
         parameters: {
             query: {
@@ -6698,6 +7096,8 @@ export interface operations {
                 fragment_kw?: string;
                 /** @description 内容分级：nsfw / safe / pending（待确认）；空 = 全部 */
                 content_rating?: string;
+                /** @description true=仅收藏, false=仅未收藏, 空=全部 */
+                favorite?: boolean;
             };
             header?: never;
             path?: never;
@@ -6859,6 +7259,198 @@ export interface operations {
             };
         };
     };
+    list_duplicate_groups_api_prompts_duplicates_get: {
+        parameters: {
+            query?: {
+                scope?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_duplicate_prompts_api_prompts_duplicates_delete_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeleteDuplicatesRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_duplicate_scan_api_prompts_duplicates_scan_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScanRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_duplicate_scan_api_prompts_duplicates_scan__scan_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                scan_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_ethnicity_candidates_api_prompts_ethnicity_get: {
+        parameters: {
+            query?: {
+                scope?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    apply_ethnicity_api_prompts_ethnicity_apply_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EthnicityApplyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     export_prompts_api_prompts_export_get: {
         parameters: {
             query?: never;
@@ -6890,6 +7482,8 @@ export interface operations {
                 fragment_match?: string;
                 fragment_kw?: string;
                 ids?: string;
+                /** @description true=仅收藏, false=仅未收藏, 空=全部 */
+                favorite?: boolean;
             };
             header?: never;
             path?: never;
@@ -6931,6 +7525,8 @@ export interface operations {
                 fragment_match?: string;
                 fragment_kw?: string;
                 content_rating?: string;
+                /** @description true=仅收藏, false=仅未收藏, 空=全部 */
+                favorite?: boolean;
             };
             header?: never;
             path?: never;
@@ -7008,6 +7604,8 @@ export interface operations {
                 fragment_match?: string;
                 /** @description 关键词需命中碎片正文 */
                 fragment_kw?: string;
+                /** @description true=仅收藏, false=仅未收藏, 空=全部 */
+                favorite?: boolean;
             };
             header?: never;
             path?: never;
@@ -7136,7 +7734,10 @@ export interface operations {
     };
     toggle_favorite_api_prompts__prompt_id__favorite_post: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description 显式目标状态；不传则兼容旧行为（取反） */
+                favorite?: boolean;
+            };
             header?: never;
             path: {
                 prompt_id: number;
@@ -7762,6 +8363,26 @@ export interface operations {
         };
     };
     get_system_config_api_system_config_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_system_metrics_api_system_metrics_get: {
         parameters: {
             query?: never;
             header?: never;

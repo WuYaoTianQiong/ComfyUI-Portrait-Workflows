@@ -12,7 +12,7 @@ import { FRAGMENT_TYPES } from '../constants'
  * 旧版共享键只在批量入口认领一次（那是它的主要用途），认领后即删除，
  * 避免继续漏进单条入口。
  */
-export type ReplaceMode = 'batch' | 'single'
+export type ReplaceMode = 'batch' | 'single' | 'gallery'
 
 export interface ReplaceRow {
   key: number

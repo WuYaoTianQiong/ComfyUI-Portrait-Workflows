@@ -663,6 +663,90 @@ def _migrate_v6_drop_fragments(database):
     database.execute_sql("DROP TABLE IF EXISTS fragments")
 
 
+def _migrate_v11_tf_dangling_fk(database):
+    """v11：去掉 template_fragments 上指向已删除 `fragments` 表的外键。
+
+    v6 直接 `DROP TABLE fragments`，但 SQLite 11.0 之前在 DROP 表时**不会**清理
+    其它表里指向它的外键；而 peewee 连接时 `PRAGMA foreign_keys = 1`。于是任何
+    删除 template_fragments 行的语句都会报
+    `no such table: main.fragments` —— 提示词删除、去重清理全部 500。
+
+    修复方式：按现有列建新表、搬数据、换名。SQLite 不能 ALTER 掉外键，只能重建。
+    注意必须 `PRAGMA foreign_keys = OFF` 期间重建（否则同一条悬空外键会拦住
+    INSERT ... SELECT），并且**不能在事务内改这个 pragma**，所以在函数里单独处理。
+
+    幂等：重建后外键列表里不再有 fragments，重复执行直接返回。
+    """
+    dangling = [
+        row
+        for row in database.execute_sql("PRAGMA foreign_key_list(template_fragments)")
+        if row[2] in ("fragments", "main.fragments")
+    ]
+    alive = database.execute_sql(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fragments'"
+    ).fetchone()
+    if not dangling or alive:
+        return  # 没有悬空外键，或者旧表还在（新库走 create_tables，不会到这一步）
+
+    logger = __import__("logging").getLogger("atelier.migrations")
+    logger.info("重建 template_fragments：移除指向已删除 fragments 表的外键")
+
+    has_fragment_id = any(
+        row[1] == "fragment_id"
+        for row in database.execute_sql("PRAGMA table_info(template_fragments)")
+    )
+    keep_cols = ["id", "template_id", "prompt_id", "fragment_type",
+                 "cached_content", "sort_order"]
+    col_list = ", ".join(keep_cols)
+
+    database.execute_sql("PRAGMA foreign_keys = OFF")
+    try:
+        with database.atomic():
+            database.execute_sql(
+                "CREATE TABLE template_fragments_v11 ("
+                " id INTEGER NOT NULL PRIMARY KEY,"
+                " template_id INTEGER NOT NULL,"
+                " prompt_id INTEGER,"
+                " fragment_type TEXT NOT NULL,"
+                " cached_content TEXT NOT NULL,"
+                " sort_order INTEGER NOT NULL,"
+                " FOREIGN KEY (template_id) REFERENCES templates (id),"
+                " FOREIGN KEY (prompt_id) REFERENCES prompts (id))"
+            )
+        # 旧库里有指向已删提示词的悬空 prompt_id（线上 133 条），不置空就搬不过去。
+        # cached_content 本来就是快照，置空引用不影响模板页展示。
+        database.execute_sql(
+            f"UPDATE template_fragments SET prompt_id = NULL "
+            f"WHERE prompt_id IS NOT NULL AND NOT EXISTS ("
+            f"  SELECT 1 FROM prompts p WHERE p.id = template_fragments.prompt_id)"
+        )
+        database.execute_sql(
+            f"INSERT INTO template_fragments_v11 ({col_list}) "
+            f"SELECT {col_list} FROM template_fragments"
+        )
+        with database.atomic():
+            database.execute_sql("DROP TABLE template_fragments")
+            database.execute_sql(
+                "ALTER TABLE template_fragments_v11 RENAME TO template_fragments")
+            database.execute_sql(
+                "CREATE INDEX IF NOT EXISTS templatefragment_template_id "
+                "ON template_fragments (template_id)")
+            database.execute_sql(
+                "CREATE INDEX IF NOT EXISTS templatefragment_prompt_id "
+                "ON template_fragments (prompt_id)")
+    finally:
+        database.execute_sql("PRAGMA foreign_keys = ON")
+
+    leftovers = [
+        row
+        for row in database.execute_sql("PRAGMA foreign_key_list(template_fragments)")
+        if row[2] in ("fragments", "main.fragments")
+    ]
+    if leftovers:
+        raise RuntimeError("v11 后 template_fragments 仍有指向 fragments 的外键")
+    logger.info("template_fragments 重建完成（原表含 fragment_id=%s）", has_fragment_id)
+
+
 def _backfill_category_system_key(database, info: dict) -> None:
     """给已存在的同名分类补 system_key；不主动创建缺失分类。"""
     key = info["system_key"]
@@ -870,6 +954,9 @@ MIGRATIONS = [
         lambda database: _migrate_v9_asset_overrides(database)),
     (10, "姿势可用性与双人人数风险从代码常量迁到覆盖表",
         lambda database: _migrate_v10_pose_metrics(database)),
+    (11, "重建 template_fragments：移除指向已删除 fragments 表的悬空外键"
+         "（否则任何删除都会报 no such table: main.fragments）",
+        lambda database: _migrate_v11_tf_dangling_fk(database)),
 ]
 
 

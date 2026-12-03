@@ -2,14 +2,23 @@ import { flushPromises } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick, ref } from 'vue'
 
+import { apiPost } from '../api/client'
 import type { HistoryItem, JobSnapshot } from '../api/types'
 import type { WorkflowRow } from '../api/workflows'
 import { usePromptMatrix, type MatrixRunRequest } from './usePromptMatrix'
+
+// 成图核对走 apiPost('/api/media/exists')；这里只接管请求层，不掺业务逻辑。
+vi.mock('../api/client', () => ({
+  apiGet: vi.fn(async () => ({})),
+  apiPost: vi.fn(async () => ({ items: [] })),
+}))
 
 const store = new Map<string, string>()
 
 beforeEach(() => {
   store.clear()
+  vi.mocked(apiPost).mockReset()
+  vi.mocked(apiPost).mockResolvedValue({ items: [] })
   Object.defineProperty(globalThis, 'localStorage', {
     value: {
       getItem: (key: string) => store.get(key) ?? null,
@@ -60,6 +69,22 @@ function snapshot(id: number, status: string, error = ''): JobSnapshot {
 
 function shot(id: number, jobId: number): HistoryItem {
   return { id, job_id: jobId, filename: `img${id}.png`, is_favorite: false } as unknown as HistoryItem
+}
+
+/** done 快照 + 成图；`type` 与后端 items[].images[] 的形状对齐。 */
+function withImages(id: number, filenames: string[]): JobSnapshot {
+  const base = snapshot(id, 'done')
+  return {
+    ...base,
+    items: [
+      {
+        status: 'done',
+        seed: 1,
+        error: '',
+        images: filenames.map((filename) => ({ filename, subfolder: '', type: 'output' })),
+      },
+    ],
+  } as unknown as JobSnapshot
 }
 
 function setup() {
@@ -162,6 +187,31 @@ describe('usePromptMatrix 提交', () => {
     await nextTick()
     expect(api.cells).toHaveLength(4)
     expect(api.cells.every((c) => c.status === 'idle' && c.jobId === null)).toBe(true)
+    expect(api.showPreview).toBe(true)
+  })
+
+  it('条件没变就不再画「下一轮预览」（否则看起来像一个卡住的待提交）', async () => {
+    const { api } = setup()
+    api.setCount(1)
+    await api.submit(1)
+    // 刚跑过、条件一模一样：预览卡是纯重复
+    expect(api.showPreview).toBe(false)
+
+    // 改张数 = 下一轮条件变了，这时预览才有信息量
+    api.setCount(2)
+    await nextTick()
+    expect(api.showPreview).toBe(true)
+  })
+
+  it('换工作流也会让下一轮预览重新出现', async () => {
+    const { api } = setup()
+    api.setCount(1)
+    await api.submit(1)
+    expect(api.showPreview).toBe(false)
+
+    api.setPaths(['moss'])
+    await nextTick()
+    expect(api.showPreview).toBe(true)
   })
 })
 
@@ -230,6 +280,65 @@ describe('usePromptMatrix 任务与图片回填', () => {
     jobs.value = api.cells.map((c) => snapshot(c.jobId as number, 'done'))
     await nextTick()
     expect(api.running).toBe(false)
+  })
+
+  it('快照 done 且带成图 → 直接挂上图，不留「已完成但没图」', async () => {
+    const { api, jobs } = setup()
+    api.setCount(1)
+    await api.submit(1)
+    const id = api.cells[0].jobId as number
+    jobs.value = [withImages(id, ['a.png'])]
+    await nextTick()
+    expect(api.cells[0].status).toBe('done')
+    expect(api.cells[0].image?.filename).toBe('a.png')
+  })
+
+  it('图被删：核对后切成 gone，而不是继续挂着旧缩略图', async () => {
+    const { api, jobs } = setup()
+    api.setCount(1)
+    await api.submit(1)
+    const id = api.cells[0].jobId as number
+    jobs.value = [withImages(id, ['a.png'])]
+    await nextTick()
+    expect(api.cells[0].image?.filename).toBe('a.png')
+
+    vi.mocked(apiPost).mockResolvedValueOnce({
+      items: [{ filename: 'a.png', subfolder: '', img_type: 'output', exists: false, version: null }],
+    })
+    const flipped = await api.verifyImages()
+    expect(flipped).toBe(1)
+    expect(api.cells[0].status).toBe('gone')
+    expect(api.cells[0].image).toBeNull()
+    expect(api.cells[0].error).toContain('删除')
+  })
+
+  it('文件还在：核对只补 version，不动状态', async () => {
+    const { api, jobs } = setup()
+    api.setCount(1)
+    await api.submit(1)
+    const id = api.cells[0].jobId as number
+    jobs.value = [withImages(id, ['a.png'])]
+    await nextTick()
+
+    vi.mocked(apiPost).mockResolvedValueOnce({
+      items: [{ filename: 'a.png', subfolder: '', img_type: 'output', exists: true, version: '123' }],
+    })
+    expect(await api.verifyImages()).toBe(0)
+    expect(api.cells[0].status).toBe('done')
+    expect(api.cells[0].image?.version).toBe('123')
+  })
+
+  it('图库回流里 missing 的记录不能把格子 paint 成 done', async () => {
+    const { api, shots } = setup()
+    api.setCount(1)
+    await api.submit(1)
+    const id = api.cells[0].jobId as number
+    shots.value = [
+      { id: 9, job_id: id, filename: 'gone.png', missing: true, is_favorite: false } as unknown as HistoryItem,
+    ]
+    await nextTick()
+    expect(api.cells[0].status).toBe('gone')
+    expect(api.cells[0].image).toBeNull()
   })
 })
 

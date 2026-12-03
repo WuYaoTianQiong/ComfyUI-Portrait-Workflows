@@ -21,7 +21,7 @@ import { readSession, writeSession } from '../../../composables/useSessionState'
 export { ANGLES }
 
 /** 每页条数下拉的合法取值。 */
-export const PAGE_SIZES = [20, 60, 100, 200] as const
+export const PAGE_SIZES = [20, 60, 100, 200, 1000] as const
 
 /** 默认每页 60 条（与旧「首屏 60」口径一致）。 */
 export const DEFAULT_PAGE_SIZE = 60
@@ -35,7 +35,7 @@ export interface ReferencePageSizeSession {
 }
 
 /**
- * 每页条数归一：只接受 20 / 60 / 100 / 200，其余（缺失、脏值、0、非数字）一律回落 60。
+ * 每页条数归一：只接受 20 / 60 / 100 / 200 / 1000，其余（缺失、脏值、0、非数字）一律回落 60。
  */
 export function normalizePageSize(value: unknown): number {
   const candidate = Number(value)

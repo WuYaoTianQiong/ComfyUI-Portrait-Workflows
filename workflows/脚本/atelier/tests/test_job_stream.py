@@ -36,3 +36,21 @@ def test_subscribe_without_since_only_receives_new_events(api):
             q.get_nowait()
     finally:
         job_state.unsubscribe(q)
+
+
+def test_images_changed_is_a_signal_not_a_replayable_event(api):
+    """图库变更信号：订阅者收到，但不占序号、不进重放日志。
+
+    它没有 job 维度，也不该让断线重连去补「哪张图被删了」——前端收到重取即可。
+    """
+    from app.services import job_state
+
+    live = job_state.subscribe()
+    try:
+        job_state.publish_images_changed("integrity")
+        event = live.get(timeout=1)
+        assert event["type"] == "images"
+        assert event["data"]["reason"] == "integrity"
+        assert "seq" not in event
+    finally:
+        job_state.unsubscribe(live)

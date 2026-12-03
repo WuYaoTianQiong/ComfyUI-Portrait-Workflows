@@ -35,6 +35,7 @@ from app.services.image_meta import (
     read_embedded_run_params,
 )
 from app.services.job_state import to_utc_iso
+from app.services.image_store import normalize_subfolder, upsert_image
 from app.services.paths import _resolve_if_reparse, build_view_url, resolve_image_path
 from app.services.output_location import (
     OutputLocationError,
@@ -60,6 +61,12 @@ _sync_lock = threading.Lock()
 _dir_mtimes: dict[str, float] = {}
 _last_full_scan = -1e9
 _FULL_SCAN_INTERVAL = 600.0
+# 轻量同步节流：`POST /images/sync/light` 每次要把 ComfyUI 的 /history 拉一遍
+# （实测约 1.2s，是"点刷新要卡两秒"的全部来源）。用户连点刷新时没必要每次
+# 都去问 ComfyUI —— 上次成功扫描 N 秒内直接返回上次结果，`force=true` 才真扫。
+_LIGHT_SYNC_MIN_INTERVAL = 20.0
+_last_light_sync = -1e9
+_last_light_result: dict | None = None
 # 同名新文件至少要比墓碑/软删记录晚这么多秒，才允许自动恢复；
 # 抵消 SQLite CURRENT_TIMESTAMP 的秒级精度与 mtime 浮点误差。
 _REVIVE_MIN_NEWER_SEC = 1.0
@@ -67,7 +74,7 @@ _REVIVE_MIN_NEWER_SEC = 1.0
 # PIL 解码。启动后第一次 sync 补一次即可；新记录在入库时已经写真实宽高。
 _dimensions_backfilled = False
 _DIM_BACKFILL_LIMIT = 2000
-# 回填时只预热最近 120 张（画廊最大每页 120）；其余按需生成，避免启动后长时间铺图
+# 回填时只预热最近 120 张；其余按需生成，避免启动后长时间铺图
 _DIM_BACKFILL_PREWARM = 120
 
 
@@ -212,7 +219,9 @@ def _sync_comfyui_history() -> int:
                 # 手段应当正常处理它们（upsert 确保不会覆盖 job poller 已写入的
                 # prompt_id/job_id 等字段）。
                 try:
-                    subfolder = img.get("subfolder", "")
+                    # 同 job_state：ComfyUI /history 在 Windows 上用反斜杠，
+                    # 入库键统一成 `/`，否则与磁盘扫描写入的行互为"新图"。
+                    subfolder = normalize_subfolder(img.get("subfolder", ""))
                     img_type = img.get("type", "output")
                     if tombstone_key(filename, subfolder, img_type) in blocked:
                         skipped += 1
@@ -268,7 +277,7 @@ def _sync_comfyui_history() -> int:
                         )
                         if nr:
                             inherit_prompt_taxonomy(nr.id)
-                            prewarm_thumbnail(filename, subfolder, img_type, 600)
+                            prewarm_thumbnail(filename, subfolder, img_type)
                     except Exception:
                         pass
                 except Exception:
@@ -445,7 +454,9 @@ def _sync_disk_orphans(force: bool = False) -> int:
         Image.id, Image.filename, Image.subfolder, Image.img_type,
         Image.is_deleted, Image.captured_at,
     ).tuples():
-        path_key = (r[1], r[2] or "", r[3] or "output")
+        # 历史行里可能残留 `a\b` 形态（旧版本按 ComfyUI 原值写入）。这里按 `/` 归一，
+        # 否则同一文件会被当成"库里没有"，每轮扫描都重复插一条 disk_scan 记录。
+        path_key = (r[1], normalize_subfolder(r[2]), r[3] or "output")
         if r[4]:
             deleted_rows[path_key] = (r[0], r[5])
         else:
@@ -463,6 +474,8 @@ def _sync_disk_orphans(force: bool = False) -> int:
         candidates.sort(key=lambda item: _safe_mtime(item[0]))
         for fpath, subfolder in candidates:
             fname = fpath.name
+            # 入库键与磁盘路径一律以 `/` 为准（扫描本身已用正斜杠，这里兜底）。
+            subfolder = normalize_subfolder(subfolder)
             path_key = (fname, subfolder, "output")
             if path_key in existing:
                 continue
@@ -489,7 +502,7 @@ def _sync_disk_orphans(force: bool = False) -> int:
                     existing.add(path_key)
                     deleted_rows.pop(path_key, None)
                     added += 1
-                    prewarm_thumbnail(fname, subfolder, "output", 600)
+                    prewarm_thumbnail(fname, subfolder, "output")
                 except Exception:
                     pass
                 continue
@@ -539,7 +552,7 @@ def _sync_disk_orphans(force: bool = False) -> int:
                 ).execute()
                 existing.add((fname, subfolder, "output"))
                 added += 1
-                prewarm_thumbnail(fname, subfolder, "output", 600)
+                prewarm_thumbnail(fname, subfolder, "output")
             except Exception:
                 pass
     except Exception:
@@ -594,9 +607,7 @@ def _backfill_missing_dimensions(limit: int = _DIM_BACKFILL_LIMIT) -> int:
             ).where(Image.id == r.id).execute()
             updated += 1
             if prewarmed < _DIM_BACKFILL_PREWARM:
-                prewarm_thumbnail(
-                    r.filename or "", r.subfolder or "", r.img_type or "output", 600
-                )
+                prewarm_thumbnail(r.filename or "", r.subfolder or "", r.img_type or "output")
                 prewarmed += 1
         except Exception:
             continue
@@ -770,6 +781,16 @@ def list_history(
         rows = list(q.order_by(*order).offset(offset).limit(page_size))
         meta_cache = {r.id: _page_meta(r) for r in rows}
         missing_meta = sum(1 for meta in meta_cache.values() if not meta)
+
+    # 文件补回后立即自愈：missing_since 是巡检写的派生列，最多滞后一个巡检周期
+    # （600 秒）。本页已经为每张图 stat 过文件（meta_cache 非空 = 路径可解析），
+    # 顺手把已恢复的记录清掉，避免"图能点开、角标还写着文件缺失"。
+    healed = {r.id for r in rows if r.missing_since is not None and meta_cache.get(r.id)}
+    if healed:
+        Image.update(missing_since=None).where(Image.id.in_(healed)).execute()
+        for r in rows:
+            if r.id in healed:
+                r.missing_since = None
 
     ids = [r.id for r in rows]
 
@@ -989,21 +1010,40 @@ def sync_history(page_size: int = Query(500)):
 
 
 @router.post("/images/sync/light")
-def sync_history_light():
-    """轻量增量同步：画廊刷新/挂载时调用，只返回新增条数，不拉列表。
+def sync_history_light(force: bool = Query(False, description="true=跳过节流，立即真扫")):
+    """轻量增量同步：画廊刷新/手动点「刷新」时调用，只返回新增条数。
 
     刷新页面本身不触发任何扫描，旧实现只能等 writer 每 30 秒扫一次盘，外部
     ComfyUI 出的图最多要等半分钟才出现。这里让刷新动作显式跑一次增量扫描
     （目录 mtime 缓存命中时很快），前端再按 `added` 决定是否重拉列表。
 
-    不复用 `/images/sync`：那条是强制全量扫描并返回 500 条列表（实测约 1s），
-    挂在每次页面加载上太重，也会让前端多做一次无意义的列表解析。
+    **节流**：一次真扫里 `_sync_comfyui_history` 要拉 ComfyUI 的 /history，
+    实测约 1.2s —— 连点刷新就是在白白重复这 1.2s。因此
+    `_LIGHT_SYNC_MIN_INTERVAL` 秒内直接返回上次结果（`throttled=true`）；
+    想强制真扫就带 `force=true`（「重新扫描」按钮走这条）。
+
+    不复用 `/images/sync`：那条是强制全量扫描并返回 500 条列表，挂在刷新上太重。
     """
+    global _last_light_sync, _last_light_result
+    now = time.monotonic()
+    if (
+        not force
+        and _last_light_result is not None
+        and now - _last_light_sync < _LIGHT_SYNC_MIN_INTERVAL
+    ):
+        return {**_last_light_result, "throttled": True}
+
     visible = Image.is_deleted == False  # noqa: E712
     before = Image.select().where(visible).count()
     _added, busy = _sync_all(force=False)
     after = Image.select().where(visible).count()
-    return {"added": max(0, after - before), "total": after, "busy": busy}
+    result = {"added": max(0, after - before), "total": after, "busy": busy,
+              "throttled": False}
+    # 只在真正扫过之后才更新节流窗口（busy=别人在扫，不算）
+    if not busy:
+        _last_light_sync = time.monotonic()
+        _last_light_result = {"added": 0, "total": after, "busy": False}
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1191,6 +1231,46 @@ def batch_delete_history(body: BatchDeleteRequest):
 
 
 # ---------------------------------------------------------------------------
+# 内容分级（18+ / 待确认 / 安全）
+# ---------------------------------------------------------------------------
+
+class ImageRatingRequest(BaseModel):
+    """批量设置图片分级；`rating=""` = 清除覆盖，回落到派生口径。"""
+
+    ids: list[int] = []
+    rating: str = ""
+    # 同步写来源提示词：默认开（两个页面一套账），右键菜单可关
+    sync_prompt: bool = True
+
+
+@router.post("/images/rating")
+def set_images_rating(body: ImageRatingRequest):
+    """把选中图片设为 18+ / 待确认 / 安全，并同步到来源提示词。
+
+    分级是派生的（图片覆盖 > 来源提示词 > 安全），只改图片覆盖会出现
+    "图上 18+、提示词页还是安全"的两套账，所以默认把同一分级写给来源提示词。
+    注意该提示词下的其它图片会一起变（它们继承提示词分级）。
+    """
+    rating = (body.rating or "").strip().lower()
+    if rating and rating not in asset_meta.WRITABLE_RATINGS:
+        raise HTTPException(
+            400, f"不支持的分级：{body.rating}（仅支持 nsfw / safe / pending，或空串清除）"
+        )
+    if not body.ids:
+        return {"success": True, "updated": 0, "prompts_updated": 0}
+    try:
+        result = asset_meta.set_images_rating(
+            body.ids, rating, sync_prompt=bool(body.sync_prompt)
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    if not result["updated"]:
+        # 全部 id 都不存在（或已软删除）：当成 404 更利于排查，而不是静默 0
+        raise HTTPException(404, "没有可更新的图片（可能已被删除）")
+    return {"success": True, **result}
+
+
+# ---------------------------------------------------------------------------
 # 收藏切换
 # ---------------------------------------------------------------------------
 
@@ -1226,13 +1306,32 @@ def link_images_to_prompt(body: LinkPromptRequest):
 
 
 @router.post("/images/{item_id}/favorite")
-def toggle_favorite(item_id: int):
+def toggle_favorite(
+    item_id: int,
+    with_prompt: bool = Query(False),
+    favorite: bool = Query(None, description="显式目标状态；不传则兼容旧行为（取反）"),
+):
+    """收藏图片；`favorite` 显式给出时是幂等设置（连点/重试不会来回翻转）。
+
+    `with_prompt=true` 且图片有关联提示词时，一并设为已收藏。
+    """
     r = Image.get_or_none(Image.id == item_id)
     if r is None:
         raise HTTPException(404, "历史记录不存在")
-    new_val = not bool(r.is_favorite)
-    Image.update(is_favorite=new_val).where(Image.id == item_id).execute()
-    return {"success": True, "is_favorite": new_val}
+    new_val = (not bool(r.is_favorite)) if favorite is None else bool(favorite)
+    if new_val != bool(r.is_favorite):
+        Image.update(is_favorite=new_val).where(Image.id == item_id).execute()
+    # 只在「收藏图片」方向联动；取消收藏图片不反向取消提示词收藏
+    prompt_favorited = False
+    if new_val and with_prompt and r.prompt_id:
+        prompt_favorited = bool(
+            Prompt.update(is_favorite=True).where(Prompt.id == r.prompt_id).execute()
+        )
+    return {
+        "success": True,
+        "is_favorite": new_val,
+        "prompt_favorited": prompt_favorited,
+    }
 
 
 # ---------------------------------------------------------------------------

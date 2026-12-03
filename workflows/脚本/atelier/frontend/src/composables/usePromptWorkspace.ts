@@ -30,6 +30,8 @@ export interface PromptSession {
   fragmentMatch: 'has' | 'only'
   /** 内容分级（nsfw / pending / safe；空 = 全部） */
   contentRating: string
+  /** 只看已收藏提示词 */
+  favoriteOnly: boolean
   selectedId: number | null
   selectedIds: number[]
   scrollTop: number
@@ -52,7 +54,7 @@ export const SORT_OPTIONS = [
   { value: 'rating', label: '评级' },
 ]
 
-export const PAGE_SIZES = [20, 50, 100, 200]
+export const PAGE_SIZES = [20, 50, 100, 200, 1000]
 
 export function usePromptWorkspace() {
   const savedUi = readUi()
@@ -90,6 +92,7 @@ export function usePromptWorkspace() {
     fragmentType: '',
     fragmentMatch: 'has',
     contentRating: '',
+    favoriteOnly: false,
     selectedId: null,
     selectedIds: [],
     scrollTop: 0,
@@ -103,6 +106,7 @@ export function usePromptWorkspace() {
   const fragmentType = ref<string>(savedSession.fragmentType)
   const fragmentMatch = ref<'has' | 'only'>(savedSession.fragmentMatch)
   const contentRating = ref<string>(savedSession.contentRating)
+  const favoriteOnly = ref<boolean>(savedSession.favoriteOnly)
   const selectedId = ref<number | null>(savedSession.selectedId)
   const selectedIds = ref<Set<number>>(new Set(savedSession.selectedIds))
 
@@ -119,6 +123,7 @@ export function usePromptWorkspace() {
       fragmentType: fragmentType.value,
       fragmentMatch: fragmentMatch.value,
       contentRating: contentRating.value,
+      favoriteOnly: favoriteOnly.value,
       selectedId: selectedId.value,
       selectedIds: Array.from(selectedIds.value),
       scrollTop: listEl.value?.scrollTop ?? savedSession.scrollTop,
@@ -136,6 +141,7 @@ export function usePromptWorkspace() {
         fragmentType.value,
         fragmentMatch.value,
         contentRating.value,
+        favoriteOnly.value,
         selectedId.value,
         Array.from(selectedIds.value).sort((a, b) => a - b).join(','),
       ].join('|'),
@@ -172,6 +178,7 @@ export function usePromptWorkspace() {
     fragmentType,
     fragmentMatch,
     contentRating,
+    favoriteOnly,
     selectedId,
     selectedIds,
     listEl,

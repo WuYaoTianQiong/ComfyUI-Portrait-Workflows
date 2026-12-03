@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Lightbox from './Lightbox.vue'
 import Modal from './Modal.vue'
 import { apiPost } from '../api/client'
+import { useSettings } from '../composables/useSettings'
 import type { HistoryItem } from '../api/types'
 
 enableAutoUnmount(afterEach)
@@ -31,6 +32,8 @@ vi.mock('../api/client', () => ({
 
 beforeEach(() => {
   vi.clearAllMocks()
+  // 收藏图片同步收藏提示词默认开启；单测里显式复位，避免跨用例串状态
+  useSettings().favoriteWithPrompt.value = true
 })
 
 /** happy-dom 的 localStorage 不完整，这里补一份最小实现（刷新恢复用例需要）。 */
@@ -109,6 +112,48 @@ describe('Lightbox', () => {
     press('ArrowRight')
     await wrapper.vm.$nextTick()
     expect(wrapper.emitted('update:index')).toBeUndefined()
+  })
+
+  it('按 S 收藏当前图片，星标立即更新', async () => {
+    const wrapper = mount(Lightbox, { props: { items: ITEMS, index: 0 } })
+    press('s')
+    await flushPromises()
+
+    expect(apiPost).toHaveBeenCalledWith('/api/images/1/favorite', undefined, {
+      with_prompt: true,
+      favorite: true,
+    })
+    expect(wrapper.emitted('changed')).toBeTruthy()
+    expect(wrapper.find('.bar .tool[data-tip="取消收藏 (S)"]').text()).toBe('★')
+  })
+
+  it('关闭同步提示词后，收藏图片不再带 with_prompt', async () => {
+    useSettings().favoriteWithPrompt.value = false
+    const wrapper = mount(Lightbox, { props: { items: ITEMS, index: 0 } })
+    press('s')
+    await flushPromises()
+
+    expect(apiPost).toHaveBeenCalledWith('/api/images/1/favorite', undefined, {
+      favorite: true,
+    })
+    expect(wrapper.emitted('changed')).toBeTruthy()
+  })
+
+  it('readonly 下按 S 不写收藏', async () => {
+    mount(Lightbox, { props: { items: ITEMS, index: 0, readonly: true } })
+    press('s')
+    await flushPromises()
+    expect(apiPost).not.toHaveBeenCalledWith('/api/images/1/favorite')
+  })
+
+  it('在输入框里按 S 不会触发收藏', async () => {
+    const wrapper = mount(Lightbox, { props: { items: ITEMS, index: 0 } })
+    const input = document.createElement('input')
+    wrapper.element.appendChild(input)
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 's', bubbles: true }))
+    await flushPromises()
+
+    expect(apiPost).not.toHaveBeenCalledWith('/api/images/1/favorite')
   })
 
   it('按 Esc 关闭', async () => {
@@ -319,6 +364,23 @@ describe('Lightbox', () => {
     jump.click()
     await wrapper.vm.$nextTick()
     expect(wrapper.emitted('jump-to-prompt')?.[0]).toEqual([1127])
+  })
+
+  it('信息卡里的提示词整行可点，直接跳到提示词库', async () => {
+    const linked = { ...item(1, 'a.png'), prompt_id: 1127, prompt_name: '日系卧室' }
+    const wrapper = mount(Lightbox, { props: { items: [linked], index: 0 } })
+
+    const link = wrapper.find('.info .linkable')
+    expect(link.exists()).toBe(true)
+    expect(link.text()).toContain('日系卧室')
+
+    await link.trigger('click')
+    expect(wrapper.emitted('jump-to-prompt')?.[0]).toEqual([1127])
+  })
+
+  it('没有关联提示词时，信息卡里的提示词不可点', () => {
+    const wrapper = mount(Lightbox, { props: { items: ITEMS, index: 0 } })
+    expect(wrapper.find('.info .linkable').exists()).toBe(false)
   })
 
   it('显示提交时的编译器快照与实际负向', async () => {

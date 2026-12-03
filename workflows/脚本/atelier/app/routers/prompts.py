@@ -16,6 +16,7 @@ from app.models import (
 from app.services.fragment_syntax import parse
 from app.services import asset_meta
 from app.services.image_meta import get_image_metadata
+from app.services.prompt_delete import delete_prompts
 from app.services.tagging import set_prompt_tags_by_ids, split_tags, sync_prompt_tags
 
 router = APIRouter(tags=["提示词"])
@@ -174,9 +175,12 @@ def _prompt_ids_with_tag_text(value: str, exact: bool = False):
 def _build_prompt_query(
     search, tag, category_id, tag_ids, sort, order, tag_match="all",
     fragment_types="", fragment_match="has", fragment_kw="", content_rating="",
+    favorite=None,
 ):
     """构造提示词筛选 + 排序后的查询（不含分页），供列表、定位、批量替换共用，保证三者一致。"""
     query = Prompt.select()
+    if favorite is not None:
+        query = query.where(Prompt.is_favorite == favorite)
     if search:
         query = query.where(
             (Prompt.prompt.contains(search))
@@ -267,11 +271,12 @@ def prompt_position(
     fragment_types: str = Query("", description="碎片类型，逗号分隔"),
     fragment_match: str = Query("has", description="has=含有, only=仅含"),
     fragment_kw: str = Query("", description="关键词需命中碎片正文"),
+    favorite: bool = Query(None, description="true=仅收藏, false=仅未收藏, 空=全部"),
 ):
     """返回某条提示词在给定筛选/排序下的 0-based 全局序号，用于"定位到已选"跨页跳转。"""
     query = _build_prompt_query(
         search, tag, category_id, tag_ids, sort, order, tag_match,
-        fragment_types, fragment_match, fragment_kw,
+        fragment_types, fragment_match, fragment_kw, favorite=favorite,
     )
     ids = [r.id for r in query]
     if prompt_id in ids:
@@ -296,11 +301,12 @@ def list_prompts(
     content_rating: str = Query(
         "", description="内容分级：nsfw / safe / pending（待确认）；空 = 全部"
     ),
+    favorite: bool = Query(None, description="true=仅收藏, false=仅未收藏, 空=全部"),
 ):
     """搜索提示词列表，支持排序和分页"""
     query = _build_prompt_query(
         search, tag, category_id, tag_ids, sort, order, tag_match,
-        fragment_types, fragment_match, fragment_kw, content_rating,
+        fragment_types, fragment_match, fragment_kw, content_rating, favorite,
     )
     total = query.count()
     
@@ -340,6 +346,7 @@ def list_prompts_full(
     fragment_match: str = Query("has"),
     fragment_kw: str = Query(""),
     ids: str = Query(""),
+    favorite: bool = Query(None, description="true=仅收藏, false=仅未收藏, 空=全部"),
 ):
     """按当前筛选（或指定 ids）返回提示词全文（批量替换碎片用，不分页）。
 
@@ -353,7 +360,7 @@ def list_prompts_full(
     else:
         query = _build_prompt_query(
             search, "", category_id, tag_ids, "newest", "desc", tag_match,
-            fragment_types, fragment_match, fragment_kw,
+            fragment_types, fragment_match, fragment_kw, favorite=favorite,
         )
     rows = list(query)
     return {
@@ -389,6 +396,7 @@ def list_prompt_ids(
     fragment_match: str = Query("has"),
     fragment_kw: str = Query(""),
     content_rating: str = Query(""),
+    favorite: bool = Query(None, description="true=仅收藏, false=仅未收藏, 空=全部"),
 ):
     """当前筛选下的全部提示词 id（不分页），供「全选全部」跨页勾选。
 
@@ -398,7 +406,7 @@ def list_prompt_ids(
     """
     query = _build_prompt_query(
         search, tag, category_id, tag_ids, sort, order, tag_match,
-        fragment_types, fragment_match, fragment_kw, content_rating,
+        fragment_types, fragment_match, fragment_kw, content_rating, favorite,
     )
     ids = [r.id for r in query]
     return {"ids": ids, "total": len(ids)}
@@ -463,14 +471,19 @@ def get_prompt(prompt_id: int):
 
 # ======== Phase 1: 添加收藏/置顶切换 API ========
 @router.post("/prompts/{prompt_id}/favorite", response_model=dict)
-def toggle_favorite(prompt_id: int):
-    """切换提示词收藏状态"""
+def toggle_favorite(
+    prompt_id: int,
+    favorite: bool = Query(None, description="显式目标状态；不传则兼容旧行为（取反）"),
+):
+    """收藏提示词；`favorite` 显式给出时是幂等设置（连点/重试不会来回翻转）。"""
     r = Prompt.get_or_none(Prompt.id == prompt_id)
     if r is None:
         raise HTTPException(404, "提示词不存在")
-    r.is_favorite = not r.is_favorite
-    r.save()
-    return {"success": True, "is_favorite": r.is_favorite}
+    new_val = (not bool(r.is_favorite)) if favorite is None else bool(favorite)
+    if new_val != bool(r.is_favorite):
+        r.is_favorite = new_val
+        r.save()
+    return {"success": True, "is_favorite": bool(r.is_favorite)}
 
 
 @router.post("/prompts/{prompt_id}/pin", response_model=dict)
@@ -589,20 +602,18 @@ def delete_prompt(prompt_id: int):
         if r is None:
             raise HTTPException(404, "提示词不存在")
         # 关联表清理 + 解除历史关联 + 删主行必须同一事务
-        with db.atomic():
-            pc = PromptCategory.delete().where(PromptCategory.prompt == prompt_id).execute()
-            pt = PromptTag.delete().where(PromptTag.prompt == prompt_id).execute()
-            # entity_tags 是当前唯一的读路径，必须一起清，否则留下悬空关联
-            EntityTag.delete().where(
-                (EntityTag.entity_type == "prompt") & (EntityTag.entity_id == prompt_id)
-            ).execute()
-            gh = Image.update(prompt_id=None).where(Image.prompt_id == prompt_id).execute()
-            r.delete_instance()
+        stats = delete_prompts([prompt_id])
         return {
             "success": True,
-            "deleted": {"prompt_categories": pc, "prompt_tags": pt, "gen_history": 0},
-            "gen_history_detached": gh,
+            "deleted": {
+                "prompt_categories": stats.get("prompt_categories", 0),
+                "prompt_tags": stats.get("prompt_tags", 0),
+                "gen_history": 0,
+            },
+            "gen_history_detached": stats.get("gen_history_detached", 0),
         }
+    except HTTPException:
+        raise
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(500, f"删除失败: {type(e).__name__}: {e}")
@@ -691,17 +702,8 @@ def batch_delete_prompts(data: BatchIdsRequest):
     ids = data.ids
     if not ids:
         raise HTTPException(400, "ids 不能为空")
-    with db.atomic():
-        PromptCategory.delete().where(PromptCategory.prompt.in_(ids)).execute()
-        PromptTag.delete().where(PromptTag.prompt.in_(ids)).execute()
-        EntityTag.delete().where(
-            (EntityTag.entity_type == "prompt") & (EntityTag.entity_id.in_(ids))
-        ).execute()
-        # 与单条删除保持一致：只解除关联，不删出图记录（旧实现这里 Image.delete()，
-        # 批量删提示词会把画廊里对应的图片记录一起抹掉）
-        Image.update(prompt_id=None).where(Image.prompt_id.in_(ids)).execute()
-        deleted = Prompt.delete().where(Prompt.id.in_(ids)).execute()
-    return {"success": True, "deleted": deleted}
+    stats = delete_prompts(ids)
+    return {"success": True, "deleted": stats.get("deleted", 0)}
 
 
 @router.post("/prompts/batch_favorite")

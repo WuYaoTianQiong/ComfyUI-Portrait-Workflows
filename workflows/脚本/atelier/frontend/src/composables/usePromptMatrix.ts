@@ -1,7 +1,10 @@
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, getCurrentScope, onScopeDispose, reactive, ref, watch } from 'vue'
 
 import type { JobSnapshot, HistoryItem } from '../api/types'
 import type { WorkflowRow } from '../api/workflows'
+import { checkImagesExist, type ImageExistsItem } from '../api/images'
+import { TERMINAL_JOB_STATUSES as TERMINAL } from '../api/jobStatus'
+import { IMAGES_CHANGED_EVENT } from './useJobStream'
 import { formatApiError } from '../utils/errors'
 import {
   MATRIX_MAX_TOTAL,
@@ -13,6 +16,7 @@ import {
   type MatrixAlign,
   type MatrixCell,
   type MatrixFlowOverride,
+  type MatrixImage,
   type MatrixRow,
 } from './useWorkflowMatrix'
 
@@ -27,11 +31,19 @@ import {
  * 4. 跑的是**编辑框当前文本**（与单跑一致，所见即所得），不写回提示词库。
  */
 
-const TERMINAL = new Set(['done', 'error', 'cancelled', 'stopped'])
 const BEST_KEY = (scope: string) => `pb.matrixBest.${scope}`
 const BATCH_KEY = (scope: string) => `pb.matrixBatch.${scope}`
 /** 与合成台提交并发同口径，避免一次把后端提交线程打满。 */
 const SUBMIT_CONCURRENCY = 2
+/**
+ * 任务 done 但快照里还没有成图时的补取次数 / 间隔。
+ *
+ * 这不是「轮询进度」：只覆盖「ComfyUI 已经把任务写进 history、文件却还没被
+ * 解析到」的那几百毫秒。补不到就认定文件已被删除，而不是让格子永远挂着
+ * 「已完成」却没有图（旧实现就是这样，用户只能靠刷新页面碰运气）。
+ */
+const IMAGE_RETRY_MAX = 2
+const IMAGE_RETRY_DELAY = 900
 
 export interface MatrixRunRequest {
   path: string
@@ -196,6 +208,32 @@ export function usePromptMatrix(deps: PromptMatrixDeps) {
   )
   const running = computed(() => submitting.value || activeCount.value > 0)
 
+  /** 一行的「可比条件」签名：换流 / 换档 / 换尺寸都算下一轮条件变了。 */
+  function rowsSignature(rows: readonly MatrixRow[]): string {
+    return rows
+      .map((r) => `${r.path}|${r.tier}|${r.width}x${r.height}`)
+      .sort()
+      .join(';')
+  }
+
+  /**
+   * 「下一轮预览」要不要画。
+   *
+   * 它只在两种情况下有信息量：**还没跑过**，或者**条件已经和上一批不同**
+   * （换流 / 换档 / 改张数）。条件一样时再画一张全空的「待提交」卡，
+   * 看起来就像一个卡住的任务 —— 用户反馈的「每次跑图都多一个莫名其妙的
+   * 待提交」就是这张卡。
+   */
+  const showPreview = computed(() => {
+    if (!previewCells.value.length) return false
+    const latest = batches.value[0]
+    if (!latest) return true
+    if (latest.count !== plan.value.count) return true
+    // 旧格式批次没存 rows，无从比较：宁可多给一张预览，也不假装它一样
+    if (!latest.rows.length) return true
+    return rowsSignature(latest.rows) !== rowsSignature(plan.value.usable)
+  })
+
   function persist() {
     const scope = deps.scope()
     if (!scope) return
@@ -294,7 +332,9 @@ export function usePromptMatrix(deps: PromptMatrixDeps) {
       // 切载体后计划串不变，预览 watch 不会重发：这里直接铺预览格。
       previewCells.value = buildCells(plan.value, baseSeed.value, lockSeed.value)
     }
-    void subscribeRestored()
+    // 恢复完（含快照回填）再核对一次文件：这一屏的图可能是删完之后才打开的，
+    // 任务快照里的 items 是上一次推进时落库的，不会自己知道文件没了。
+    void subscribeRestored().then(() => verifyImages())
   }
 
   /** 已完成的任务不该再开 SSE：既省连接，刷新后也能立刻看到结果而不是「排队中」。 */
@@ -310,38 +350,217 @@ export function usePromptMatrix(deps: PromptMatrixDeps) {
         deps.track(cell.jobId)
         continue
       }
-      if (applySnapshot(cell, snap)) deps.refreshShots?.()
+      // 恢复时拿的是库里已落定的快照：done 却没有图 = 文件真的不在了，
+      // 不该再补取（那是给「刚跑完」的竞态用的），直接标成已删除。
+      const effect = applySnapshot(cell, snap, { fresh: false })
+      if (effect.refresh) deps.refreshShots?.()
       if (!TERMINAL.has(snap.status)) deps.track(cell.jobId)
     }
     persist()
   }
 
-  /** 把一份任务快照落到格子上；返回是否需要刷图库。 */
-  function applySnapshot(cell: MatrixCell, snap: JobSnapshot): boolean {
+  function imageOf(snap: JobSnapshot): MatrixImage | null {
+    const produced = snap.items?.[0]?.images?.[0]
+    if (!produced?.filename) return null
+    return {
+      filename: produced.filename,
+      subfolder: produced.subfolder ?? '',
+      img_type: produced.type ?? 'output',
+    }
+  }
+
+  /**
+   * done 但没有成图：补取两次快照。
+   *
+   * `fresh=false`（刷新页面后恢复的旧快照）不补 —— 那时图早就该在，
+   * 补不到只能说明文件被删了，多打几个请求没意义。
+   */
+  function retryImage(cell: MatrixCell, attempt = 0) {
+    if (!deps.fetchJob || !cell.jobId) return
+    if (attempt >= IMAGE_RETRY_MAX) {
+      cell.status = 'gone'
+      cell.error = '成图文件已不存在（可能被删除或清理）'
+      persist()
+      return
+    }
+    const jobId = cell.jobId
+    window.setTimeout(() => {
+      if (cell.jobId !== jobId || cell.status !== 'done' || cell.image) return
+      void deps
+        .fetchJob?.(jobId)
+        .then((snap) => {
+          if (!snap) return // 取不到快照 ≠ 图被删，不能据此下结论
+          if (cell.jobId !== jobId || cell.status !== 'done' || cell.image) return
+          const produced = imageOf(snap)
+          if (produced) {
+            cell.image = produced
+            persist()
+            return
+          }
+          // 任务确实是 done 却还是没有图：再补一次，仍没有就认定文件不在
+          if (snap.status === 'done') retryImage(cell, attempt + 1)
+        })
+        .catch(() => {})
+    }, IMAGE_RETRY_DELAY)
+  }
+
+  interface SnapshotEffect {
+    /** 需要刷一次图库（首次落定终态） */
+    refresh: boolean
+    /** 持久化字段（状态 / 成图 / jobId）真的变了 —— 只有变了才写 localStorage */
+    changed: boolean
+  }
+
+  /** 把一份任务快照落到格子上；返回是否需要刷图库、是否要落盘。 */
+  function applySnapshot(
+    cell: MatrixCell,
+    snap: JobSnapshot,
+    opts: { fresh?: boolean } = {},
+  ): SnapshotEffect {
+    const fresh = opts.fresh !== false
     const item = snap.items?.[0]
+    const produced = imageOf(snap)
+    let changed = false
+
+    // 进度：后端只对「当前正在跑」的那个 pid 填 progress，其余恒为 null。
+    const raw = item?.progress
+    const next =
+      raw && typeof raw.progress === 'number' && Number(raw.max) > 0
+        ? { value: raw.progress, max: Number(raw.max) }
+        : null
+    if ((cell.progress?.value ?? -1) !== (next?.value ?? -1)
+      || (cell.progress?.max ?? -1) !== (next?.max ?? -1)) {
+      cell.progress = next
+    }
+
     // 快照自带文件名，先挂上：试跑没有载体，图不会出现在任何提示词的历史里。
-    const produced = item?.images?.[0]
     if (produced && !cell.image) {
-      cell.image = {
-        filename: produced.filename,
-        subfolder: produced.subfolder ?? '',
-        img_type: produced.type ?? 'output',
+      cell.image = produced
+      changed = true
+    }
+
+    if (!TERMINAL.has(snap.status)) {
+      // job 级 pending 就是「已经在 ComfyUI 队列里等」，如实显示排队中，
+      // 别一提交就写「生成中」——用户会以为卡在采样上。
+      const nextStatus =
+        snap.status === 'queued' || snap.status === 'pending' ? 'queued' : 'running'
+      if (cell.status !== nextStatus) {
+        cell.status = nextStatus
+        changed = true
+      }
+      return { refresh: false, changed }
+    }
+
+    if (snap.status === 'done') {
+      // 已经判过「文件被删」的格子，别被同一个 job 的旧快照复活成 done
+      if (cell.status === 'gone' && !produced) return { refresh: false, changed }
+      if (cell.status !== 'done') {
+        cell.status = 'done'
+        changed = true
+      }
+      if (cell.error) {
+        cell.error = ''
+        changed = true
+      }
+      if (!cell.image) {
+        if (fresh) {
+          // 刚跑完的几百毫秒里文件可能还没落地：补取两次再下结论
+          retryImage(cell)
+        } else {
+          // 恢复出来的旧任务：图早该在了，没有就是真没了
+          cell.status = 'gone'
+          cell.error = '成图文件已不存在（可能被删除或清理）'
+          changed = true
+        }
+      }
+    } else {
+      if (cell.status !== 'error') {
+        cell.status = 'error'
+        changed = true
+      }
+      const reason = item?.error || `任务${snap.status === 'cancelled' ? '已取消' : '失败'}`
+      if (cell.error !== reason) {
+        cell.error = reason
+        changed = true
       }
     }
-    if (!TERMINAL.has(snap.status)) {
-      cell.status = snap.status === 'queued' ? 'queued' : 'running'
-      return false
-    }
-    if (snap.status === 'done') {
-      cell.status = 'done'
-      cell.error = ''
-    } else {
-      cell.status = 'error'
-      cell.error = item?.error || `任务${snap.status === 'cancelled' ? '已取消' : '失败'}`
-    }
-    if (!cell.jobId || refreshed.has(cell.jobId)) return false
+
+    if (!cell.jobId || refreshed.has(cell.jobId)) return { refresh: false, changed }
     refreshed.add(cell.jobId)
-    return true
+    return { refresh: true, changed }
+  }
+
+  const refKey = (ref: { filename: string; subfolder?: string | null; img_type?: string | null }) =>
+    `${ref.filename}\u0000${ref.subfolder ?? ''}\u0000${ref.img_type ?? 'output'}`
+
+  /**
+   * 核对所有已出图格子的文件是否还在。
+   *
+   * 图被删掉不会产生任何任务事件，格子会一直挂着旧缩略图（浏览器还把缩略图
+   * 按 immutable 缓存了一年）。所以打开面板 / 窗口重新聚焦时做一次批量 stat，
+   * 把「任务成功但文件没了」的格子切成 `gone`，让用户知道该重跑。
+   */
+  async function verifyImages(): Promise<number> {
+    const targets = allCells.value.filter(
+      (c) => (c.status === 'done' || c.status === 'error') && c.image?.filename,
+    )
+    if (!targets.length) return 0
+    let items: ImageExistsItem[]
+    try {
+      const resp = await checkImagesExist(targets.map((c) => c.image as MatrixImage))
+      // 容错：接口被 mock / 代理回了非预期结构时宁可不判定，也不要抛到全局
+      items = Array.isArray(resp?.items) ? resp.items : []
+    } catch {
+      return 0
+    }
+    if (!items.length) return 0
+    const state = new Map(items.map((it) => [refKey(it), it]))
+    let flipped = 0
+    for (const cell of targets) {
+      const hit = state.get(refKey(cell.image as MatrixImage))
+      if (!hit) continue
+      if (!hit.exists) {
+        cell.image = null
+        cell.status = 'gone'
+        cell.error = '图片文件已被删除'
+        flipped += 1
+        continue
+      }
+      // 同名覆盖过：换 version 让缩略图 URL 跟着变，不吃旧缓存
+      if (hit.version && cell.image && cell.image.version !== hit.version) {
+        cell.image = { ...cell.image, version: hit.version }
+      }
+    }
+    if (flipped) persist()
+    return flipped
+  }
+
+  let verifyTimer: number | null = null
+  /** 聚焦 / 打开面板这类动作常常连着来，合并成一次请求。 */
+  function verifySoon() {
+    if (typeof window === 'undefined' || verifyTimer !== null) return
+    verifyTimer = window.setTimeout(() => {
+      verifyTimer = null
+      void verifyImages()
+    }, 300)
+  }
+
+  if (getCurrentScope()) {
+    const onFocus = () => verifySoon()
+    const onVisible = () => {
+      if (!document.hidden) verifySoon()
+    }
+    // 后台巡检发现「图没了 / 图回来了」时立刻复核，不必等用户切窗口。
+    const onImagesChanged = () => verifySoon()
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onVisible)
+    window.addEventListener(IMAGES_CHANGED_EVENT, onImagesChanged)
+    onScopeDispose(() => {
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onVisible)
+      window.removeEventListener(IMAGES_CHANGED_EVENT, onImagesChanged)
+      if (verifyTimer !== null) window.clearTimeout(verifyTimer)
+    })
   }
 
   watch(() => deps.scope(), restore, { immediate: true })
@@ -371,14 +590,19 @@ export function usePromptMatrix(deps: PromptMatrixDeps) {
       if (!allCells.value.length) return
       const byId = new Map(snapshots.map((s) => [s.id, s]))
       let needRefresh = false
+      let changed = false
       for (const cell of allCells.value) {
         if (!cell.jobId) continue
         const snap = byId.get(cell.jobId)
         if (!snap) continue
-        if (applySnapshot(cell, snap)) needRefresh = true
+        const effect = applySnapshot(cell, snap, { fresh: true })
+        if (effect.refresh) needRefresh = true
+        if (effect.changed) changed = true
       }
       if (needRefresh) deps.refreshShots?.()
-      persist()
+      // 一帧 SSE 只会带来「进度数字变了」，没必要每次都把 8 个批次序列化进
+      // localStorage（那是同步磁盘 I/O，横评 6 个任务时每秒十几次）。
+      if (changed) persist()
     },
     { deep: true },
   )
@@ -392,14 +616,26 @@ export function usePromptMatrix(deps: PromptMatrixDeps) {
       for (const shot of shots) {
         if (shot.job_id) byJob.set(shot.job_id, shot)
       }
+      let changed = false
       for (const cell of allCells.value) {
         if (!cell.jobId) continue
         const image = byJob.get(cell.jobId)
-        if (image) {
-          cell.image = image
-          if (cell.status !== 'error') cell.status = 'done'
+        if (!image) continue
+        // 库里已标记「文件缺失」的记录不能当有效成图：否则删完图点回面板，
+        // 格子又被 paint 成 done，用户以为图还在。
+        if (image.missing) {
+          if (cell.status !== 'gone') {
+            cell.image = null
+            cell.status = 'gone'
+            cell.error = '图片文件已被删除'
+            changed = true
+          }
+          continue
         }
+        cell.image = image
+        if (cell.status !== 'error') cell.status = 'done'
       }
+      if (changed) persist()
     },
     { deep: true, immediate: true },
   )
@@ -455,6 +691,7 @@ export function usePromptMatrix(deps: PromptMatrixDeps) {
     cell.status = 'queued'
     cell.error = ''
     cell.image = null
+    cell.progress = null
     try {
       const result = await deps.submit({
         path: cell.path,
@@ -613,6 +850,7 @@ export function usePromptMatrix(deps: PromptMatrixDeps) {
     plan,
     batches,
     previewCells,
+    showPreview,
     cells,
     running,
     submitting,
@@ -627,6 +865,8 @@ export function usePromptMatrix(deps: PromptMatrixDeps) {
     submit,
     retry,
     rerun,
+    verifyImages,
+    verifySoon,
     clearBatch,
     clearPreview,
     clear,

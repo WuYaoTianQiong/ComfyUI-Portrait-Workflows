@@ -216,6 +216,127 @@ describe('PromptView 碎片级筛选', () => {
     const lastParams = calls[calls.length - 1][1] as Record<string, unknown>
     expect(lastParams.fragment_types).toBe('')
   })
+
+  it('「仅收藏」开关按 favorite=true 重查列表，取消后不再带该参数', async () => {
+    const wrapper = await mountView()
+
+    await wrapper.find('.fav-toggle').trigger('click')
+    await flushPromises()
+
+    let calls = vi.mocked(apiGet).mock.calls.filter(([path]) => path === '/api/prompts')
+    let lastParams = calls[calls.length - 1][1] as Record<string, unknown>
+    expect(lastParams.favorite).toBe(true)
+    expect(lastParams.page).toBe(1)
+    expect(wrapper.find('.active-filters').text()).toContain('仅收藏')
+
+    await wrapper.find('.fav-toggle').trigger('click')
+    await flushPromises()
+
+    calls = vi.mocked(apiGet).mock.calls.filter(([path]) => path === '/api/prompts')
+    lastParams = calls[calls.length - 1][1] as Record<string, unknown>
+    expect(lastParams.favorite).toBeUndefined()
+    expect(wrapper.find('.active-filters').exists()).toBe(false)
+  })
+})
+
+describe('PromptView 批量收藏', () => {
+  beforeEach(() => {
+    vi.mocked(apiPost).mockClear()
+  })
+
+  it('「收藏」与「取消收藏」分别按 favorite=true / false 提交', async () => {
+    const wrapper = await mountView()
+    await wrapper.find('.row-check').trigger('click')
+    await flushPromises()
+
+    await wrapper.findAll('button').find((b) => b.text() === '收藏')!.trigger('click')
+    await flushPromises()
+
+    await wrapper.find('.row-check').trigger('click')
+    await wrapper.findAll('button').find((b) => b.text() === '取消收藏')!.trigger('click')
+    await flushPromises()
+
+    const calls = vi
+      .mocked(apiPost)
+      .mock.calls.filter(([path]) => path === '/api/prompts/batch_favorite')
+    expect(calls).toHaveLength(2)
+    expect(calls[0][1]).toEqual({ ids: [1] })
+    expect(calls[0][2]).toEqual({ favorite: true })
+    expect(calls[1][1]).toEqual({ ids: [1] })
+    expect(calls[1][2]).toEqual({ favorite: false })
+  })
+})
+
+describe('PromptView 列表行右键菜单', () => {
+  beforeEach(() => {
+    vi.mocked(apiPost).mockClear()
+  })
+
+  // 菜单 Teleport 到 body：用例会各挂一份，收尾清掉，免得下一个用例摸到上一个的菜单
+  afterEach(() => {
+    document.body.querySelectorAll('.ctx-menu').forEach((el) => el.remove())
+  })
+
+  /** 菜单在 body 下，不在 wrapper 里。 */
+  function menuEl() {
+    return document.body.querySelector('.ctx-menu')
+  }
+
+  it('右键行唤出菜单，条目覆盖删除/收藏/复制/替换', async () => {
+    const wrapper = await mountView()
+    await wrapper.find('.row').trigger('contextmenu', { clientX: 120, clientY: 200 })
+    await flushPromises()
+
+    const menu = menuEl()
+    expect(menu).toBeTruthy()
+    for (const text of ['复制提示词', '复制名称', '收藏', '置顶', '替换碎片出图', '删除这条']) {
+      expect(menu!.textContent).toContain(text)
+    }
+    // 标题是那一行的名称，不是当前详情
+    expect(menu!.querySelector('.ctx-title')?.textContent).toBe('示例')
+  })
+
+  it('点「收藏」收藏被右击的那条（不依赖详情 selection）', async () => {
+    const wrapper = await mountView()
+    await wrapper.find('.row').trigger('contextmenu', { clientX: 120, clientY: 200 })
+    await flushPromises()
+
+    const favorite = Array.from(menuEl()!.querySelectorAll('button'))
+      .find((b) => b.textContent?.includes('收藏'))!
+    favorite.click()
+    await flushPromises()
+
+    const calls = vi.mocked(apiPost).mock.calls.filter(([path]) => path === '/api/prompts/1/favorite')
+    expect(calls).toHaveLength(1)
+    expect(calls[0][2]).toEqual({ favorite: true })
+    // 点完菜单要收起
+    expect(menuEl()).toBeNull()
+  })
+
+  it('「标为 18+」按单条写覆盖层，不牵动勾选集合', async () => {
+    const wrapper = await mountView()
+    await wrapper.find('.row').trigger('contextmenu', { clientX: 120, clientY: 200 })
+    await flushPromises()
+
+    const nsfw = Array.from(menuEl()!.querySelectorAll('button'))
+      .find((b) => b.textContent?.includes('标为 18+'))!
+    nsfw.click()
+    await flushPromises()
+
+    const calls = vi
+      .mocked(apiPost)
+      .mock.calls.filter(([path]) => path === '/api/assets/overrides/batch')
+    expect(calls).toHaveLength(1)
+    expect(calls[0][1]).toEqual({ asset_type: 'prompt', keys: ['1'], rating: 'nsfw' })
+    expect(menuEl()).toBeNull()
+  })
+
+  it('悬浮「⋯」唤出同一张菜单', async () => {
+    const wrapper = await mountView()
+    await wrapper.find('.row .row-menu').trigger('click')
+    await flushPromises()
+    expect(menuEl()).toBeTruthy()
+  })
 })
 
 describe('PromptView 切换提示词', () => {
@@ -307,6 +428,58 @@ describe('PromptView 切换提示词', () => {
     await wrapper.find('.row[data-id="1"]').trigger('click')
     await flushPromises()
 
+    expect(confirmSpy).not.toHaveBeenCalled()
+    expect(wrapper.find('.dirty-badge').exists()).toBe(false)
+    confirmSpy.mockRestore()
+  })
+
+  /**
+   * 回归：以前保存后仍会弹「有未保存的修改」。
+   *
+   * 两个原因：服务端保存时把标签重拼成 `", "`（与前端原文不同），以及保存到
+   * 详情 refetch 落地之间的空窗期 `dirty` 还是 true。
+   */
+  it('保存后（服务端重拼标签）再切条目，不误报未保存修改', async () => {
+    let serverTags = 'a,b'
+    let serverPrompt = '内容1'
+    vi.mocked(apiGet).mockImplementation(async (path: string) => {
+      if (path === '/api/prompts') {
+        return {
+          prompts: [promptListItem(1), promptListItem(2)],
+          total: 2,
+          page: 1,
+          page_size: 50,
+        }
+      }
+      if (path.includes('/history')) return { items: [] }
+      if (path.includes('/api/categories')) return { categories: [] }
+      if (path.includes('/api/tags')) return { tags: [] }
+      const matched = path.match(/^\/api\/prompts\/(\d+)/)
+      if (matched) {
+        const id = Number(matched[1])
+        return id === 1
+          ? { ...promptDetail(1), tags: serverTags, prompt: serverPrompt }
+          : promptDetail(id)
+      }
+      return {}
+    })
+
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const wrapper = await mountView()
+
+    await wrapper.find('textarea.editor.pos').setValue('内容1（改过）')
+    await flushPromises()
+    expect(wrapper.find('.dirty-badge').exists()).toBe(true)
+
+    // 服务端此刻已落库：正文更新 + 标签被 sync_prompt_tags() 重拼成 ", "
+    serverPrompt = '内容1（改过）'
+    serverTags = 'a, b'
+    await wrapper.find('.action-bar .btn.primary').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.dirty-badge').exists()).toBe(false)
+
+    await wrapper.find('.row[data-id="2"]').trigger('click')
+    await flushPromises()
     expect(confirmSpy).not.toHaveBeenCalled()
     expect(wrapper.find('.dirty-badge').exists()).toBe(false)
     confirmSpy.mockRestore()

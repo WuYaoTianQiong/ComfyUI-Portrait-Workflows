@@ -16,15 +16,18 @@ from app.services import workflow_catalog  # noqa: E402
 from app.services.workflow_manifest import MANIFEST_FILENAME  # noqa: E402
 from app.services.workflow_parser import (  # noqa: E402
     CANONICAL_RATIOS,
+    _LATENT_NODE_TYPES,
+    _TEXT_ENCODE_NODES,
     detect_workflow_caps,
     detect_workflow_params,
     is_video_workflow,
     load_workflow,
 )
 
-LATENT_TYPES = {"EmptyLatentImage", "EmptySD3LatentImage", "EmptyFlux2LatentImage"}
-TEXT_NODES = {"CLIPTextEncode", "TextEncodeQwenImage21", "TextEncodeQwenImageEdit",
-              "TextEncodeQwenImageEditPlus"}
+# 单一来源：直接复用解析器的节点表，避免两处各抄一份后漂移
+# （2026-12-03 就是因为这里没跟上，H3 工作流被误判成 utility）
+LATENT_TYPES = set(_LATENT_NODE_TYPES)
+TEXT_NODES = set(_TEXT_ENCODE_NODES)
 SPECIAL_NODES = {"SeedVR2VideoUpscaler", "LoadImage"}
 
 

@@ -1,5 +1,6 @@
 """缩略图生成与缓存"""
 import hashlib
+import os
 import queue
 import threading
 from pathlib import Path
@@ -15,6 +16,14 @@ THUMBNAIL_DIR = settings.thumbnail_dir
 
 #: 改缩略图算法/尺寸策略时递增，旧缓存自然失效。
 THUMB_VERSION = 2
+
+#: 「标准缩略图」尺寸 —— 全项目唯一的数字。
+#:
+#: 出图入库后由预热线程按这个尺寸铺缓存，前端网格也按这个尺寸取，
+#: 两头必须一致才命中缓存。此前两处各写一个数（预热 600、横评格子 400），
+#: 结果横评每一张都要拿 4K 原图现转，「图出来得很慢」就被当成了加载问题。
+#: 需要更小的图（密集列表）请显式传 size，那是另一种用途，不共用这份缓存。
+THUMB_SIZE = 600
 
 
 def _get_image_path(filename: str, subfolder: str, img_type: str) -> Optional[Path]:
@@ -72,19 +81,28 @@ def generate_thumbnail(
     if thumb_path.exists():
         return thumb_path
 
+    tmp_path = thumb_path.with_name(f"{thumb_path.name}.{threading.get_ident()}.tmp")
     try:
         with PILImage.open(img_path) as img:
             img.thumbnail((size, size), PILImage.LANCZOS)
             if img.mode not in ("RGB", "L"):
                 img = img.convert("RGB")
-            img.save(str(thumb_path), "WEBP", quality=80)
+            # 先写临时文件再原子替换：出图瞬间「前端请求」和「预热线程」会同时
+            # 生成同一张缩略图，直接 save 到缓存路径会让另一个读到自己写了一半的
+            # webp（表现就是网格里偶发裂图 / 灰块），而缩略图又是 immutable 缓存。
+            img.save(str(tmp_path), "WEBP", quality=80)
+            os.replace(tmp_path, thumb_path)
         return thumb_path
     except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         return None
 
 
 # ---------------------------------------------------------------------------
-# 缩略图预热：同步/出图入库后后台生成 600px 缩略图。
+# 缩略图预热：同步/出图入库后后台生成标准尺寸（THUMB_SIZE）缩略图。
 #
 # 画廊首屏按需生成时，一页 60 张冷缓存实测约 1.2s（6 并发），而且会跟列表请求
 # 抢 PIL/磁盘。入库时提前铺好，用户切到画廊时直接命中文件缓存。
@@ -100,7 +118,7 @@ def prewarm_thumbnail(
     filename: str,
     subfolder: str = "",
     img_type: str = "output",
-    size: int = 600,
+    size: int = THUMB_SIZE,
 ) -> None:
     """把一张图排进缩略图预热队列；不等待、不抛异常。"""
     global _PREWARM_WORKER

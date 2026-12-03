@@ -26,6 +26,8 @@ const props = defineProps<{
   fragmentMatch: 'has' | 'only'
   /** 内容分级（nsfw / pending / safe；空 = 全部） */
   contentRating: string
+  /** 只看已收藏提示词 */
+  favoriteOnly: boolean
 }>()
 
 const emit = defineEmits<{
@@ -39,6 +41,7 @@ const emit = defineEmits<{
   'set-fragment-type': [value: string]
   'set-fragment-match': [value: 'has' | 'only']
   'set-content-rating': [value: string]
+  'toggle-favorite-only': []
   'clear-tags': []
   'clear-fragment': []
   'clear-filters': []
@@ -48,7 +51,9 @@ const tagPanelOpen = ref(false)
 
 const tagById = computed(() => new Map(props.tags.map((t) => [t.id, t])))
 /** 分类选中态在分类列表里已经高亮，不再重复出筛选 chip；这里只汇总标签/碎片。 */
-const hasChipFilters = computed(() => props.tagIds.length > 0 || props.fragmentType !== '')
+const hasChipFilters = computed(
+  () => props.favoriteOnly || props.tagIds.length > 0 || props.fragmentType !== '',
+)
 
 function onSearchInput(event: Event) {
   emit('update:search', (event.target as HTMLInputElement).value)
@@ -122,6 +127,15 @@ function onFragmentTypeChange(event: Event) {
       <option value="nsfw">18+</option>
     </select>
     <button
+      class="btn btn-sm fav-toggle"
+      :class="{ active: favoriteOnly }"
+      :aria-pressed="favoriteOnly"
+      :title="favoriteOnly ? '只看已收藏（点击取消）' : '只看已收藏提示词'"
+      @click="emit('toggle-favorite-only')"
+    >
+      ★
+    </button>
+    <button
       v-if="sort !== 'default'"
       class="btn btn-sm order-btn"
       :title="order === 'desc' ? '降序（点切换）' : '升序（点切换）'"
@@ -186,6 +200,14 @@ function onFragmentTypeChange(event: Event) {
   </div>
 
   <div v-if="hasChipFilters" class="active-filters">
+    <button
+      v-if="favoriteOnly"
+      class="filter-chip"
+      title="取消只看收藏"
+      @click="emit('toggle-favorite-only')"
+    >
+      ★ 仅收藏 ×
+    </button>
     <button
       v-for="id in tagIds"
       :key="id"
@@ -305,6 +327,16 @@ function onFragmentTypeChange(event: Event) {
 .order-btn {
   flex: none;
   padding: 2px 7px;
+}
+
+.fav-toggle {
+  flex: none;
+  padding: 2px 7px;
+}
+
+.fav-toggle.active {
+  border-color: var(--warn);
+  color: var(--warn);
 }
 
 .tag-toggle {

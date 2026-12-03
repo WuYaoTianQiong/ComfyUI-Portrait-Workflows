@@ -64,7 +64,7 @@ const PROMPT_PRESETS: Array<{ label: string; text: string }> = [
 
 // 换脸必须用「双 LoadImage」的换脸工作流，单独一份，不能被文生图工作流覆盖
 const { faceswapWorkflowPath: workflowPath } = useSettings()
-const { workflows } = useWorkflows()
+const { workflows } = useWorkflows(workflowPath)
 const { busy: generating, job: activeJob, error: generateError, submitAndTrack } = useGenerate()
 const { revealImage } = useImageLocation()
 const toast = useToast()

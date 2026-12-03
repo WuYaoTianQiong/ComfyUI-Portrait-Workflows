@@ -16,14 +16,29 @@
 #   加一项、SeedVR 表加一项、尺寸下限按倍率分流（_set_latent_size 多一个 min_side
 #   形参并在 5 个调用点透传）；尺寸计算本体仍留在 latent_size.py，未继续膨胀。
 #   Lightbox 仅给历史档案的倍率反算表补 '0.1x' 一行。
+# 2026-11-24 PromptView.vue 1517 → 1581（+64）：批量出图从原生确认框改为
+#   复用 Modal/WorkflowPicker/WorkflowParams 的确认弹窗（BatchGenerateModal.vue），
+#   左卡按 ids 取全量清单（复用 /prompts/full）、两列分页并可点名称跳转。
+#   PromptView 只多出开关状态、清单查询、提交接线与跳转转发；弹窗骨架、参数控件
+#   与分页都在既有组件里，没有可再拆的整块结构。
 
-app/routers/images.py	1788
+# 2026-12-03 人工豁免（本批 atelier WIP 一起提交）：以下增长均为成组功能，组件骨架/工具函数已拆到独立文件，主文件只增接线与状态：
+#   images.py 1788→1887（+99）：图片评分/收藏路由（ImageRatingRequest / set_images_rating / toggle_favorite / sync_history_light）。
+#   workflow_parser.py 1802→1909（+107）：object_info 缓存（cached_object_info_only / skip_default_prefill）+
+#     H3 条件节点白名单（_TEXT_ENCODE_NODES / _LATENT_NODE_TYPES 各加 MiniMaxH3ImageConditioning）；尺寸计算本体仍在 latent_size.py。
+#   BatchReplaceModal.vue 1705→1966（+261）：批量替换从纯文本改为分段（segmentation.ts）+ 预览/确认。
+#   Lightbox.vue 2811→2920（+109）：评分/收藏控件 + 键位（confirmKeys.ts），表单在独立组件里。
+#   GalleryView.vue 新 2049：图库评分/收藏/右键菜单入口（ContextMenu/BatchReplaceModal 均已独立成文件）。
+#   PromptView.vue 1581→1850（+269）：提示词评分、重复扫描面板（DuplicateScanPanel.vue 独立）与行菜单接线。
+
+app/routers/images.py	1887
 app/services/reference_library.py	1503
-app/services/workflow_parser.py	1802
-frontend/src/components/BatchReplaceModal.vue	1705
-frontend/src/components/Lightbox.vue	2811
+app/services/workflow_parser.py	1909
+frontend/src/components/BatchReplaceModal.vue	1966
+frontend/src/components/Lightbox.vue	2920
 frontend/src/composables/recipeModel.ts	1730
 frontend/src/composables/useReferenceRecipe.ts	2067
 frontend/src/composables/useReferenceRecipeDraft.ts	1940
-frontend/src/views/PromptView.vue	1517
+frontend/src/views/PromptView.vue	1850
+frontend/src/views/GalleryView.vue	2049
 frontend/src/views/reference/ReferenceStudioTab.vue	3556

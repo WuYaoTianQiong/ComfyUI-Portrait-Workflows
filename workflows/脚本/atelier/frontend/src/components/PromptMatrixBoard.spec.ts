@@ -90,6 +90,37 @@ describe('PromptMatrixBoard 渲染', () => {
     expect(wrapper.text()).toContain('任务 #321')
     expect(wrapper.text()).toContain('进行中')
   })
+
+  it('采样进度按步数显示，状态文字不变时数字也会动', () => {
+    const cells = buildCells(plan, 1, true)
+    cells[0].status = 'running'
+    cells[0].jobId = 321
+    cells[0].progress = { value: 9, max: 20 }
+    const wrapper = mountBoard(cells, { running: true })
+    expect(wrapper.text()).toContain('9 / 20 步')
+    expect(wrapper.find('.progress-fill').attributes('style')).toContain('45%')
+  })
+
+  it('成图被删的格子给「重新生成」，不冒充生成失败', async () => {
+    const cells = buildCells(plan, 1, true)
+    cells[0].status = 'gone'
+    cells[0].jobId = 99
+    cells[0].error = '图片文件已被删除'
+    const wrapper = mountBoard(cells)
+    expect(wrapper.find('.cell.gone').exists()).toBe(true)
+    expect(wrapper.text()).toContain('成图已删除')
+    expect(wrapper.text()).toContain('图片文件已被删除')
+    await wrapper.find('.cell.gone button').trigger('click')
+    expect(wrapper.emitted('rerun')?.[0]).toEqual([[cells[0].key]])
+  })
+
+  it('done 但还没图时不显示「待提交」，给读取中态', () => {
+    const cells = buildCells(plan, 1, true)
+    cells[0].status = 'done'
+    cells[0].jobId = 7
+    const wrapper = mountBoard(cells)
+    expect(wrapper.text()).toContain('成图读取中')
+  })
 })
 
 describe('PromptMatrixBoard 选择与动作', () => {

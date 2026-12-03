@@ -608,6 +608,97 @@ def test_scan_missing_marks_and_heals(api, seed_history):
         (settings.comfyui_root / "output" / "probe.png").unlink(missing_ok=True)
 
 
+def test_scan_missing_skips_when_output_root_missing(api, seed_history, tmp_path, monkeypatch):
+    """output 根不可用时整轮跳过，不能把全库误标成缺失。"""
+    from app.config import settings
+    from app.models import Image
+    from app.services import integrity
+
+    item = seed_history(filename="offline.png")
+    monkeypatch.setattr(settings, "comfyui_root", tmp_path / "missing-root")
+
+    result = integrity.scan_missing()
+    assert result["skipped"] is True
+    assert result["marked"] == 0
+    assert Image.get_by_id(item.id).missing_since is None
+
+
+def test_scan_missing_guard_blocks_mass_marking(api, seed_history, monkeypatch):
+    """单轮待标记比例过半时熔断，拒绝落库（路径解析异常的典型特征）。"""
+    from app.models import Image
+    from app.services import integrity
+
+    a = seed_history(filename="guard-a.png")
+    b = seed_history(filename="guard-b.png")
+    monkeypatch.setattr(integrity, "_GUARD_MIN_TOTAL", 1)
+    monkeypatch.setattr(integrity, "_GUARD_RATIO", 0.5)
+
+    result = integrity.scan_missing()
+    assert result["skipped"] is True
+    assert result["marked"] == 0
+    assert Image.get_by_id(a.id).missing_since is None
+    assert Image.get_by_id(b.id).missing_since is None
+
+
+def test_list_heals_missing_flag_when_file_is_back(api, seed_history):
+    """文件补回后，列表读取顺手清掉滞后的 missing_since（角标不再显示缺失）。"""
+    from datetime import datetime
+
+    from app.config import settings
+    from app.models import Image
+
+    item = seed_history(filename="healed.png")
+    Image.update(missing_since=datetime.now()).where(Image.id == item.id).execute()
+    probe = settings.comfyui_root / "output" / "healed.png"
+    probe.write_bytes(b"not-a-real-png")
+    try:
+        body = api.get("/api/images").json()
+        row = next(it for it in body["items"] if it["id"] == item.id)
+        assert row["missing"] is False
+        assert Image.get_by_id(item.id).missing_since is None
+    finally:
+        probe.unlink(missing_ok=True)
+
+
+def test_favorite_is_idempotent_with_explicit_target(api, seed_history):
+    """显式 favorite=true/false 是幂等设置；不传时仍兼容旧的取反行为。"""
+    from app.models import Image
+
+    item = seed_history(filename="fav.png")
+
+    for _ in range(2):
+        body = api.post(f"/api/images/{item.id}/favorite?favorite=true").json()
+        assert body["is_favorite"] is True
+    assert bool(Image.get_by_id(item.id).is_favorite) is True
+
+    for _ in range(2):
+        body = api.post(f"/api/images/{item.id}/favorite?favorite=false").json()
+        assert body["is_favorite"] is False
+    assert bool(Image.get_by_id(item.id).is_favorite) is False
+
+    # 旧前端/脚本不传 favorite 时保持原语义：取反
+    assert api.post(f"/api/images/{item.id}/favorite").json()["is_favorite"] is True
+
+
+def test_prompt_favorite_is_idempotent_with_explicit_target(api, seed_prompt):
+    """提示词收藏同样支持显式目标值；不传时兼容旧的取反行为。"""
+    from app.models import Prompt
+
+    p = seed_prompt(name="收藏幂等测试")
+
+    for _ in range(2):
+        body = api.post(f"/api/prompts/{p.id}/favorite?favorite=true").json()
+        assert body["is_favorite"] is True
+    assert bool(Prompt.get_by_id(p.id).is_favorite) is True
+
+    for _ in range(2):
+        body = api.post(f"/api/prompts/{p.id}/favorite?favorite=false").json()
+        assert body["is_favorite"] is False
+    assert bool(Prompt.get_by_id(p.id).is_favorite) is False
+
+    assert api.post(f"/api/prompts/{p.id}/favorite").json()["is_favorite"] is True
+
+
 def test_disk_scan_job_index_invalidates_after_new_job(api, seed_prompt):
     """新增任务后，磁盘兜底扫描要能重新匹配到来源提示词。
 

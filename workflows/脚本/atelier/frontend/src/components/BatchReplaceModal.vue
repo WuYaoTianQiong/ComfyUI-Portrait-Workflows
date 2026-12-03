@@ -10,7 +10,7 @@ import { apiGet, thumbnailUrl } from '../api/client'
 import { FRAGMENT_TYPES } from '../constants'
 import { batchReplaceSegments, type ReplacementItem, type TypeOutcome } from '../utils/segmentation'
 import { formatDateTime, formatElapsed, statusLabel } from '../utils/format'
-import { useSettings } from '../composables/useSettings'
+import { useScopedWorkflow, useSettings } from '../composables/useSettings'
 import { useWorkflows } from '../composables/useWorkflows'
 import { useWorkflowCaps } from '../composables/useWorkflowCaps'
 import { useWorkflowQuality } from '../composables/useWorkflowQuality'
@@ -53,6 +53,8 @@ const props = defineProps<{
   /** 碎片筛选（与左侧列表同一份条件，否则"看到的"和"替换的"不是一批） */
   fragmentTypes: string[]
   fragmentMatch: 'has' | 'only'
+  /** 只看已收藏（与左侧列表同一份条件） */
+  favoriteOnly?: boolean
   selectedIds: number[]
   /** 页面当前的工作流；设置里还没选过时作为兜底。 */
   workflowPath: string
@@ -61,6 +63,16 @@ const props = defineProps<{
   lockPromptName?: string
   /** 最近一次替换出图的任务 id；有值时「任务与结果」页签可以接回来。 */
   jobId?: number | null
+  /** 指定清单/任务存储模式：画廊入口传 gallery，避免与提示词页串设置。 */
+  storageMode?: ReplaceMode
+  /** 是否显示「记住设置，之后一键重跑」开关（仅画廊入口）。 */
+  showQuickToggle?: boolean
+  /** 免弹窗开关当前状态（由父组件持久化）。 */
+  quickMode?: boolean
+  /** 开在灯箱里时抬一层，否则会被查看器整块盖住。 */
+  raised?: boolean
+  /** 提交进行中：主按钮转圈并禁用，避免"点了没反应"。 */
+  submitting?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -77,38 +89,55 @@ const emit = defineEmits<{
       items: Array<{ promptId: number; seed: number | null; promptOverride: string }>
     },
   ]
+  'update:quickMode': [value: boolean]
+  /** 免弹窗所需的完整设置快照（开关开启 / 提交 / 关闭时回传）。 */
+  'quick-config': [
+    config: {
+      replacements: Array<{ type: string; content: string; missing: 'skip' | 'append' }>
+      workflowPath: string
+      quality: string
+      aspectRatio: string
+    },
+  ]
 }>()
 
-/**
- * 工作流与页面共用 settings 里那一份（同一个 ref）：
- * 在弹窗里换工作流，页面顶部的工作流也跟着换，关闭后再打开不会各说各话。
- * 设置里还没选过时退回父组件传来的值，测试与首次加载都能显示。
- */
-const { workflowPath: settingsWorkflowPath, orientation } = useSettings()
-const wfPath = computed<string>({
-  get: () => settingsWorkflowPath.value || props.workflowPath,
-  set: (value) => {
-    settingsWorkflowPath.value = value
-  },
-})
-const { workflows, allWorkflows } = useWorkflows()
-const quality = useWorkflowQuality(wfPath)
-const aspectRatio = useWorkflowAspectRatio(wfPath)
-const { caps, qualityOptions, aspectRatios, defaultRatio } = useWorkflowCaps(
-  wfPath, allWorkflows, aspectRatio,
-)
-
 // ---------------------------------------------------------------------------
-// 入口模式：批量 / 单条
+// 入口模式：批量 / 单条 / 画廊
 // ---------------------------------------------------------------------------
 //
-// 两个入口共用这个弹窗，但清单与最近任务必须各存一份：批量配好的「替换 8 类」
-// 不该出现在单条入口里。存储键的口径集中在 useReplaceRows 与 lastJobKey()。
+// 三个入口共用这个弹窗，但清单、最近任务、工作流都必须各存一份：批量配好的
+// 「替换 8 类」不该出现在单条入口里，画廊挑的工作流也不该改掉提示词页的。
+// 存储键的口径集中在 useReplaceRows、lastJobKey() 与 wfScope。
 
 /** 单条入口锁定到一条提示词；该值决定清单与任务存到哪把键。 */
 const lockedId = computed(() => props.lockPromptId ?? null)
-const replaceMode = computed<ReplaceMode>(() => (lockedId.value !== null ? 'single' : 'batch'))
+const replaceMode = computed<ReplaceMode>(
+  () => props.storageMode ?? (lockedId.value !== null ? 'single' : 'batch'),
+)
 const { rows, makeRow, load: loadRows, reset: resetRows } = useReplaceRows(() => replaceMode.value)
+
+/**
+ * 工作流 / 画质 / 比例：本弹窗按入口各记一份，不再借用页面那一份。
+ * 画廊入口与画廊页共用 `gallery` —— 画廊没有别的选择入口，拆开会出现
+ * "弹窗里改了工作流，画廊重跑却用另一个"。
+ */
+const { orientation } = useSettings()
+const wfScope = computed<string>(() =>
+  replaceMode.value === 'gallery' ? 'gallery' : `prompt.replace.${replaceMode.value}`,
+)
+const wfPath = useScopedWorkflow(() => wfScope.value, () => props.workflowPath)
+const { workflows, allWorkflows } = useWorkflows(wfPath)
+const quality = useWorkflowQuality(wfPath, () => wfScope.value)
+const aspectRatio = useWorkflowAspectRatio(wfPath, () => wfScope.value)
+const { selected: wfRow, caps, qualityOptions, aspectRatios, defaultRatio } = useWorkflowCaps(
+  wfPath, allWorkflows, aspectRatio,
+)
+/**
+ * 本弹窗只把提示词（替换后正文）注入工作流，不提供任何输入图。
+ * 选中一份要喂图的编辑 / 换脸 / 参考合成流时必然缺图 —— ComfyUI 会以
+ * 「Invalid image file」整批拒掉（2026-12-01 实测），所以在前端就说明并拦住。
+ */
+const needsImage = computed(() => (Number(wfRow.value?.image_slots) || 0) > 0)
 
 // ---------------------------------------------------------------------------
 // 提交后的任务进度与结果
@@ -236,6 +265,28 @@ const promptQuery = ref('')
 const selected = ref<Set<number>>(new Set())
 const fullOpen = ref<Set<number>>(new Set())
 
+/**
+ * 完整提示词的手动改写（按提示词 id 存）：只影响本次出图，不写回提示词库。
+ * 优先于碎片替换结果 —— 用户可以在「完整提示词」区里做最后微调。
+ */
+const promptEdits = ref<Record<number, string>>({})
+
+/** 最终送出去图的文本：手动改过就用改后的，否则用替换结果。 */
+function finalPrompt(row: MatchedRow): string {
+  const edited = promptEdits.value[row.id]
+  return edited !== undefined && edited.trim() ? edited : row.replaced
+}
+
+function setPromptEdit(id: number, value: string) {
+  promptEdits.value = { ...promptEdits.value, [id]: value }
+}
+
+function resetPromptEdit(id: number) {
+  const next = { ...promptEdits.value }
+  delete next[id]
+  promptEdits.value = next
+}
+
 /** 勾选优先：左侧有勾选就只看勾选项，没勾选才用当前筛选全部。 */
 const scope = ref<'selected' | 'filtered'>(
   props.selectedIds.length ? 'selected' : 'filtered',
@@ -299,6 +350,7 @@ watch(
     promptQuery.value = ''
     selected.value = new Set()
     fullOpen.value = new Set()
+    promptEdits.value = {}
   },
   { immediate: true },
 )
@@ -308,6 +360,7 @@ function resetOptions() {
   activeKey.value = null
   scope.value = props.selectedIds.length ? 'selected' : 'filtered'
   fullOpen.value = new Set()
+  promptEdits.value = {}
 }
 
 const usingSelected = computed(() => lockedId.value !== null || scope.value === 'selected')
@@ -328,6 +381,7 @@ const { data: fullData } = useQuery<{ items: FullPromptRow[]; total: number }>({
           props.tagMatch,
           props.fragmentTypes.join(','),
           props.fragmentMatch,
+          props.favoriteOnly,
         ],
   ),
   queryFn: () =>
@@ -340,6 +394,7 @@ const { data: fullData } = useQuery<{ items: FullPromptRow[]; total: number }>({
           tag_match: props.tagMatch,
           fragment_types: props.fragmentTypes.join(','),
           fragment_match: props.fragmentMatch,
+          favorite: props.favoriteOnly ? true : undefined,
         }),
   enabled: computed(
     () => props.open && (!usingSelected.value || effectiveIds.value.length > 0),
@@ -406,12 +461,34 @@ watch(
   [validReplacements, () => fullData.value?.items],
   async ([specs, items]) => {
     const prompts = items ?? []
-    if (!props.open || !specs.length || !prompts.length) {
+    if (!props.open || !prompts.length) {
       previewRows.value = []
       return
     }
-    const contentByType = new Map(specs.map((s) => [s.type, s.content]))
     const seq = ++previewSeq
+
+    /**
+     * 没命中清单（或压根没配替换）时，单条入口仍把原提示词列出来 ——
+     * 用户可以直接在「完整提示词」区里改正文后出图，不该被"没差异"卡住。
+     * 批量入口维持原样：只列真正发生替换/追加的条目。
+     */
+    const asIs = (p: FullPromptRow): MatchedRow => ({
+      id: p.id,
+      name: p.name || `#${p.id}`,
+      seed: p.seed ?? null,
+      replaced: p.prompt,
+      outcomes: [],
+      skipped: [],
+      replacedCount: 0,
+      appendedCount: 0,
+    })
+    const keepUnchanged = lockedId.value !== null
+
+    if (!specs.length) {
+      if (seq === previewSeq) previewRows.value = keepUnchanged ? prompts.map(asIs) : []
+      return
+    }
+    const contentByType = new Map(specs.map((s) => [s.type, s.content]))
     try {
       const outcomes = await batchReplaceSegments(
         prompts.map((p) => ({ id: p.id, text: p.prompt })),
@@ -420,9 +497,9 @@ watch(
       if (seq !== previewSeq) return
       previewRows.value = prompts.flatMap((p) => {
         const hit = outcomes.get(p.id)
-        if (!hit || hit.replaced === null) return []
+        if (!hit || hit.replaced === null) return keepUnchanged ? [asIs(p)] : []
         const changed = hit.outcomes.filter((o) => o.action !== 'skipped')
-        if (!changed.length) return []
+        if (!changed.length) return keepUnchanged ? [asIs(p)] : []
         return [{
           id: p.id,
           name: p.name || `#${p.id}`,
@@ -460,18 +537,30 @@ const visibleRows = computed<MatchedRow[]>(() => {
   })
 })
 
+/** 单条入口锁定的那一行；有它就把完整提示词编辑器拍平到右侧顶部。 */
+const singleRow = computed(() =>
+  lockedId.value !== null ? (matchedAll.value.find((r) => r.id === lockedId.value) ?? null) : null,
+)
+
 const totalCount = computed(() => fullData.value?.items.length ?? 0)
 const unmatchedCount = computed(() => Math.max(0, totalCount.value - matchedAll.value.length))
 const replacedCells = computed(() => matchedAll.value.reduce((n, r) => n + r.replacedCount, 0))
 const appendedCells = computed(() => matchedAll.value.reduce((n, r) => n + r.appendedCount, 0))
 const skippedCells = computed(() => matchedAll.value.reduce((n, r) => n + r.skipped.length, 0))
 
-/** 类型/范围/内容变化后默认全选匹配项；检索不改变已选集合。 */
+/**
+ * 类型/范围/内容变化，或弹窗重新打开后默认全选匹配项；检索不改变已选集合。
+ *
+ * 必须把 props.open 纳入依赖：打开时 open watch 会清空 selected，若只看 id 串，
+ * 再次打开同一条时 id 串没变 → 不会重新全选 → selectedCount=0 → 主按钮偶发灰色。
+ */
 watch(
-  () => matchedAll.value.map((r) => r.id).join(','),
-  () => {
+  [() => props.open, () => matchedAll.value.map((r) => r.id).join(',')],
+  ([open]) => {
+    if (!open) return
     selected.value = new Set(matchedAll.value.map((r) => r.id))
   },
+  { immediate: true },
 )
 
 const selectedRows = computed(() =>
@@ -551,12 +640,42 @@ function invertVisible() {
   selected.value = next
 }
 
+/** 免弹窗需要的完整设置快照：替换清单 + 工作流 + 画质 / 比例。 */
+function quickConfig() {
+  return {
+    replacements: validReplacements.value.map((r) => ({
+      type: r.type,
+      content: r.content,
+      missing: r.missing === 'append' ? ('append' as const) : ('skip' as const),
+    })),
+    workflowPath: wfPath.value,
+    quality: caps.value.quality ? quality.value : '1.0x',
+    aspectRatio: caps.value.orientation ? (aspectRatio.value || defaultRatio.value) : '',
+  }
+}
+
+function onQuickModeChange(event: Event) {
+  const enabled = (event.target as HTMLInputElement).checked
+  emit('update:quickMode', enabled)
+  if (enabled) emit('quick-config', quickConfig())
+}
+
+function closeModal() {
+  // 开关已开启时关闭弹窗也保存一次，避免改完设置点「取消」后旧配置还在用
+  if (props.quickMode) emit('quick-config', quickConfig())
+  emit('close')
+}
+
 function submit() {
-  if (!validReplacements.value.length || !selectedCount.value) return
+  // 没配替换清单也要能跑：完整提示词区可直接编辑/原样出图，只要求选到了提示词。
+  if (!selectedCount.value) return
+  // 要喂图的工作流这条路走不通（按钮已禁用，这里兜一次，防脚本/回车绕过）
+  if (needsImage.value) return
+  if (props.quickMode) emit('quick-config', quickConfig())
   const items = selectedRows.value.map((r) => ({
     promptId: r.id,
     seed: r.seed,
-    promptOverride: r.replaced,
+    promptOverride: finalPrompt(r),
   }))
   emit('submit', {
     types: validReplacements.value.map((r) => r.type),
@@ -572,9 +691,10 @@ function submit() {
   <Modal
     :open="open"
     :title="lockedId ? '替换碎片出图' : '批量替换碎片'"
-    width="min(1180px, 96vw)"
-    height="min(720px, 88vh)"
-    @close="emit('close')"
+    width="min(1680px, 97vw)"
+    height="min(860px, 92vh)"
+    :raised="raised"
+    @close="closeModal"
   >
     <template #head>
       <div class="tabs">
@@ -644,10 +764,13 @@ function submit() {
           </button>
           <span class="spacer" />
           <span v-if="!caps.prompt" class="warn">当前工作流不注入提示词，无法替换出图</span>
+          <span v-else-if="needsImage" class="warn">
+            这个工作流需要输入图片，替换碎片只喂文字，换成文生图工作流再出图
+          </span>
         </div>
       </div>
 
-      <div class="main">
+      <div class="main" :class="singleRow ? 'main-triple' : 'main-double'">
         <section class="left">
           <div class="panel-head">
             <span class="step-no">2</span>
@@ -777,9 +900,36 @@ function submit() {
           </div>
         </section>
 
+        <!-- 单条入口：完整提示词是主角，独占一整行全宽展示，不再挤在差异卡里 -->
+        <section v-if="singleRow" class="prompt-editor">
+          <div class="prompt-editor-head">
+            <span class="step-no">3</span>
+            <span class="step-title">完整提示词（可直接编辑）</span>
+            <span class="spacer" />
+            <span class="count">{{ (promptEdits[singleRow.id] ?? singleRow.replaced).length }} 字</span>
+            <button
+              v-if="promptEdits[singleRow.id] !== undefined"
+              class="btn btn-sm"
+              title="放弃手动修改，恢复为替换后的文本"
+              @click="resetPromptEdit(singleRow.id)"
+            >
+              恢复替换结果
+            </button>
+          </div>
+          <textarea
+            class="full-prompt-input editor-main"
+            spellcheck="false"
+            :value="promptEdits[singleRow.id] ?? singleRow.replaced"
+            @input="setPromptEdit(singleRow.id, ($event.target as HTMLTextAreaElement).value)"
+          />
+          <span class="full-prompt-hint">
+            这里改的文本只用于本次出图，不会写回提示词库；清空则按替换结果出图
+          </span>
+        </section>
+
         <section class="right">
           <div class="panel-head right-head">
-            <span class="step-no">3</span>
+            <span class="step-no">{{ singleRow ? 4 : 3 }}</span>
             <span class="step-title">将发生什么</span>
             <span
               v-if="lockedId"
@@ -798,7 +948,9 @@ function submit() {
 
           <div class="op-summary" aria-live="polite">
             <template v-if="!rows.length">
-              <span class="muted">先添加碎片类型</span>
+              <span class="muted">
+                {{ lockedId ? '可直接编辑完整提示词后出图' : '先添加碎片类型' }}
+              </span>
             </template>
             <template v-else-if="!validReplacements.length">
               <span class="muted">填好至少一项替换内容后显示匹配数量</span>
@@ -819,7 +971,7 @@ function submit() {
             </template>
           </div>
 
-          <div class="list-toolbar">
+          <div v-if="!singleRow" class="list-toolbar">
             <input
               v-model="promptQuery"
               class="prompt-search"
@@ -861,7 +1013,7 @@ function submit() {
                   替换 {{ row.replacedCount }}
                 </span>
                 <span class="spacer" />
-                <button class="btn btn-sm" @click="toggleFull(row.id)">
+                <button v-if="!singleRow" class="btn btn-sm" @click="toggleFull(row.id)">
                   {{ fullOpen.has(row.id) ? '收起完整提示词' : '完整提示词' }}
                 </button>
               </header>
@@ -885,9 +1037,29 @@ function submit() {
                 <div v-if="row.skipped.length" class="diff-note muted">
                   未改：{{ row.skipped.map((t) => `【${t}】`).join('、') }}（原提示词没有这些类型）
                 </div>
-                <div v-if="fullOpen.has(row.id)" class="full-prompt">
-                  <span class="diff-label">完整提示词（替换后）</span>
-                  <pre>{{ row.replaced }}</pre>
+                <div v-if="fullOpen.has(row.id) && !singleRow" class="full-prompt">
+                  <div class="full-prompt-head">
+                    <span class="diff-label">
+                      {{ lockedId ? '完整提示词（可直接编辑）' : '完整提示词（替换后，可直接编辑）' }}
+                    </span>
+                    <button
+                      v-if="promptEdits[row.id] !== undefined"
+                      class="btn btn-sm"
+                      title="放弃手动修改，恢复为替换后的文本"
+                      @click="resetPromptEdit(row.id)"
+                    >
+                      恢复替换结果
+                    </button>
+                  </div>
+                  <textarea
+                    class="full-prompt-input"
+                    spellcheck="false"
+                    :value="promptEdits[row.id] ?? row.replaced"
+                    @input="setPromptEdit(row.id, ($event.target as HTMLTextAreaElement).value)"
+                  />
+                  <span class="full-prompt-hint">
+                    这里改的文本只用于本次出图，不会写回提示词库；清空则按替换结果出图
+                  </span>
                 </div>
               </div>
             </article>
@@ -973,15 +1145,24 @@ function submit() {
 
     <template #footer>
       <template v-if="tab === 'config'">
+        <label
+          v-if="showQuickToggle"
+          class="quick-toggle"
+          title="保存当前替换清单与出图设置，之后在画廊点工具栏按钮直接重跑"
+        >
+          <input type="checkbox" :checked="quickMode" @change="onQuickModeChange" />
+          <span>记住设置，之后一键重跑（不再弹窗）</span>
+        </label>
         <span class="note">只影响本次出图，不修改提示词库</span>
         <span class="spacer" />
-        <button class="btn btn-sm" @click="emit('close')">取消</button>
+        <button class="btn btn-sm" @click="closeModal">取消</button>
         <button
           class="btn btn-sm primary"
-          :disabled="!selectedCount || !caps.prompt || !wfPath"
+          :class="{ loading: submitting }"
+          :disabled="submitting || !selectedCount || !caps.prompt || needsImage || !wfPath"
           @click="submit"
         >
-          {{ submitLabel }}
+          {{ submitting ? '提交中…' : submitLabel }}
         </button>
       </template>
       <template v-else>
@@ -989,7 +1170,7 @@ function submit() {
         <span class="spacer" />
         <button class="btn btn-sm" @click="tab = 'config'">继续替换</button>
         <button class="btn btn-sm" @click="emit('go-jobs')">打开任务页</button>
-        <button class="btn btn-sm primary" @click="emit('close')">关闭</button>
+        <button class="btn btn-sm primary" @click="closeModal">关闭</button>
       </template>
     </template>
 
@@ -999,6 +1180,7 @@ function submit() {
       :index="0"
       :readonly="previewReadonly"
       :workflows="workflows"
+      :raised="raised"
       @close="closePreviewImage"
       @jump-to-prompt="(id) => emit('jump-to-prompt', id)"
     />
@@ -1350,13 +1532,22 @@ function submit() {
   color: var(--accent-link);
 }
 
+/* 三列并排：②替换清单 ③完整提示词 ④将发生什么 各占一列 */
 .main {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 360px minmax(0, 1fr);
   gap: var(--gap);
   align-items: stretch;
+}
+
+.main-triple {
+  grid-template-columns: minmax(300px, 1fr) minmax(340px, 1.1fr) minmax(380px, 1.2fr);
+}
+
+/* 批量入口没有独立提示词编辑器，退回两列 */
+.main-double {
+  grid-template-columns: minmax(320px, 1fr) minmax(0, 1.6fr);
 }
 
 .left,
@@ -1388,7 +1579,7 @@ function submit() {
 
 /* 锁定提示词是上下文，不是按钮：描边弱化，避免和可点控件抢注意力 */
 .scope-chip {
-  max-width: 300px;
+  max-width: 420px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1397,6 +1588,35 @@ function submit() {
   border-radius: var(--radius-pill);
   color: var(--muted);
   font-size: var(--fs-xs);
+}
+
+/* 单条入口的主编辑器：全宽、随内容长高，一眼看完整条提示词 */
+.prompt-editor {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap-xs);
+  padding: var(--gap-sm);
+  border: 1px solid var(--primary);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+}
+
+.prompt-editor-head {
+  display: flex;
+  align-items: center;
+  gap: var(--gap-sm);
+}
+
+/* 第 3 列的提示词框吃满整列高度：跟随弹窗弹性伸缩，超出才内部滚动 */
+.prompt-editor .full-prompt-input {
+  flex: 1 1 0;
+  min-height: 0;
+  max-height: none;
+  height: auto;
+  resize: none;
+  overflow-y: auto;
 }
 
 .op-summary {
@@ -1656,14 +1876,35 @@ function submit() {
   border-top: 1px dashed var(--border);
 }
 
-.full-prompt pre {
-  margin: 2px 0 0;
-  white-space: pre-wrap;
-  word-break: break-word;
+.full-prompt-head {
+  display: flex;
+  align-items: center;
+  gap: var(--gap-sm);
+}
+
+/* 完整提示词可编辑：给足高度，长提示词不用在只读小块里憋着 */
+.full-prompt-input {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 132px;
+  max-height: 320px;
+  resize: vertical;
+  margin-top: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text);
   font: inherit;
   font-size: var(--fs-sm);
   line-height: 1.55;
-  color: var(--text);
+}
+
+.full-prompt-hint {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: var(--fs-xs);
 }
 
 .count {
@@ -1682,21 +1923,41 @@ function submit() {
   font-size: var(--fs-sm);
 }
 
+/* 画廊入口的免弹窗开关：和底部说明文案并排 */
+.quick-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.quick-toggle input {
+  margin: 0;
+}
+
 .spacer {
   flex: 1;
 }
 
-@media (max-width: 900px) {
-  .main {
-    grid-template-columns: 1fr;
+@media (max-width: 1100px) {
+  /* 窗口不够宽时退回纵向堆叠，避免三列挤成纸条 */
+  .main-triple,
+  .main-double {
+    grid-template-columns: minmax(0, 1fr);
     overflow-y: auto;
   }
 
   .left,
-  .right {
-    min-height: 420px;
+  .right,
+  .prompt-editor {
+    min-height: 320px;
   }
+}
 
+@media (max-width: 700px) {
   /* 窄屏时工作流独占一行，避免和类型/范围抢位置 */
   .context-row .wf-picker {
     flex-basis: 100%;

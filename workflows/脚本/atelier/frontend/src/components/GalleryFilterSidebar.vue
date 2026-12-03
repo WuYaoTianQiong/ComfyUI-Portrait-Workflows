@@ -24,6 +24,7 @@ const props = defineProps<{
   selectedTags: number[]
   tagMatch: 'all' | 'any'
   onlyMissing: boolean
+  onlyFavorite: boolean
   facets: ImageFacets | undefined
   source: string
   dateFacet: string
@@ -37,6 +38,7 @@ const emit = defineEmits<{
   'toggle-tag': [id: number]
   'update:tag-match': [value: 'all' | 'any']
   'toggle-missing': []
+  'toggle-favorite': []
   'clear-tags': []
   'clear-filters': []
   'toggle-facet': [key: FacetKey, value: string]
@@ -150,6 +152,10 @@ function facetValue(key: FacetKey): string {
       <label v-show="!facetCollapsed.status" class="check">
         <input type="checkbox" :checked="onlyMissing" @change="emit('toggle-missing')" />
         <span>只看文件缺失</span>
+      </label>
+      <label v-show="!facetCollapsed.status" class="check">
+        <input type="checkbox" :checked="onlyFavorite" @change="emit('toggle-favorite')" />
+        <span>只看已收藏</span>
       </label>
     </section>
 

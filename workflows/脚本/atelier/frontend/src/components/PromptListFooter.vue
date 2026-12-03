@@ -21,6 +21,7 @@ defineEmits<{
   selectAllMatching: []
   clearSelection: []
   batchFavorite: []
+  batchUnfavorite: []
   batchReplace: []
   batchGenerate: []
   batchDelete: []
@@ -55,6 +56,9 @@ defineEmits<{
     <button class="btn btn-sm" @click="$emit('clearSelection')">取消</button>
     <span class="spacer" />
     <button class="btn btn-sm" @click="$emit('batchFavorite')">收藏</button>
+    <button class="btn btn-sm" title="把选中的提示词取消收藏" @click="$emit('batchUnfavorite')">
+      取消收藏
+    </button>
     <button
       class="btn btn-sm"
       title="替换选中提示词的某一类碎片后出图"

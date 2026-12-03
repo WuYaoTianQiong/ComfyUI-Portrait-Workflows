@@ -212,6 +212,18 @@ class JobImage(BaseModel):
     type: Optional[str] = None
 
 
+class JobProgress(BaseModel):
+    """采样进度：只有「当前正在跑」的那个条目会带，其余为空。
+
+    前端横评格子在「生成中」时显示 `progress / max`，状态文字不变时
+    数字在动，用户才能确认任务没有卡住。
+    """
+
+    progress: int = 0
+    max: int = 0
+    current_node: str = ""
+
+
 class JobItem(BaseModel):
     prompt_id: Optional[int] = None
     seed: Optional[int] = None
@@ -225,6 +237,8 @@ class JobItem(BaseModel):
     orientation: Optional[str] = None
     aspect_ratio: Optional[str] = None
     images: list[JobImage] = Field(default_factory=list)
+    #: ComfyUI 的实时步进；未在跑时为 None
+    progress: Optional[JobProgress] = None
 
 
 class JobSnapshot(BaseModel):

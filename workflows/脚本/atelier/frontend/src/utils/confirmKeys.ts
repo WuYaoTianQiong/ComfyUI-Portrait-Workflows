@@ -12,7 +12,6 @@ export interface ConfirmPromptMeta {
 }
 
 export const CONFIRM_PROMPTS = {
-  batchGenerate: { key: 'prompt.batchGenerate', label: '批量出图' },
   batchReplace: { key: 'prompt.batchReplace', label: '替换碎片出图' },
   smartSegment: { key: 'prompt.smartSegment', label: '智能分段' },
   editorSubmit: { key: 'editor.submit', label: '图像编辑提交' },

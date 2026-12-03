@@ -6,8 +6,9 @@
 - `PUT  /api/assets/overrides/{type}/{key}` 单条 upsert
 - `POST /api/assets/overrides/batch`      批量 upsert
 
-提示词的「待确认」是派生态（关键词命中但未显式标记），不落库，因此只出现在
-stats 与 `/api/prompts?content_rating=pending`，不在覆盖行列表里。
+提示词的「待确认」既可能是派生态（关键词命中但未显式标记，不落库，
+只出现在 stats 与 `/api/prompts?content_rating=pending` 的计数里），
+也可能是人工显式写入（画廊右键「待确认」，会落库并出现在覆盖行列表里）。
 """
 from typing import Any, Optional
 
@@ -77,12 +78,13 @@ def asset_stats():
 @router.get("/assets/overrides", response_model=list[OverrideRow])
 def list_asset_overrides(
     asset_type: str = Query("", description="pose / prompt / image / workflow；空 = 全部"),
-    rating: str = Query("", description="nsfw / safe；空 = 全部"),
+    rating: str = Query("", description="nsfw / safe / pending；空 = 全部"),
     limit: int = Query(200),
     offset: int = Query(0),
 ):
-    if rating and rating not in asset_meta.VALID_RATINGS:
-        raise HTTPException(400, f"不支持的分级：{rating}（仅支持 nsfw / safe）")
+    # 覆盖行里可能存着人工标的 pending，所以筛选口径用 EFFECTIVE_RATINGS
+    if rating and rating not in asset_meta.EFFECTIVE_RATINGS:
+        raise HTTPException(400, f"不支持的分级：{rating}（仅支持 nsfw / safe / pending）")
     rows = asset_meta.list_overrides(asset_type, rating, limit, offset)
     return [_to_row(row) for row in rows]
 

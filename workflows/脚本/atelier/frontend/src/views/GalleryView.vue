@@ -7,11 +7,12 @@ import Lightbox from '../components/Lightbox.vue'
 import Icon from '../components/Icon.vue'
 import CompareModal from '../components/CompareModal.vue'
 import PromptTrialPanel from '../components/PromptTrialPanel.vue'
+import BatchReplaceModal from '../components/BatchReplaceModal.vue'
 import Modal from '../components/Modal.vue'
 import GalleryFilterSidebar from '../components/GalleryFilterSidebar.vue'
 import GalleryGrid from '../components/GalleryGrid.vue'
-import { apiPost } from '../api/client'
-import { batchSetAssetOverrides } from '../api/assets'
+import ContextMenu, { type ContextMenuItem } from '../components/ContextMenu.vue'
+import { apiGet, apiPost } from '../api/client'
 import {
   backfillImageTaxonomy,
   batchDeleteImages,
@@ -20,7 +21,9 @@ import {
   listImageIds,
   listImages,
   setImageFavorite,
+  setImagesRating,
   syncImagesLight,
+  type ImageRating,
 } from '../api/images'
 import { listCategories, listTags } from '../api/taxonomy'
 import { useToast } from '../composables/useToast'
@@ -29,13 +32,14 @@ import { useWorkflowCaps } from '../composables/useWorkflowCaps'
 import { useGenerate } from '../composables/useGenerate'
 import { loadRerunInitial, type RerunInitial } from '../composables/useRerunDraft'
 import { findHistoryItem } from '../composables/useImagePreview'
-import { useSettings } from '../composables/useSettings'
+import { useSettings, useScopedWorkflow } from '../composables/useSettings'
 import { useWorkflowQuality } from '../composables/useWorkflowQuality'
 import { useWorkflowAspectRatio } from '../composables/useWorkflowAspectRatio'
 import { useImageLocation } from '../composables/useImageLocation'
 import { useGallerySelection } from '../composables/useGallerySelection'
 import type { HistoryItem, HistoryPage, ImageFacets } from '../api/types'
 import { flattenCategories } from '../utils/categories'
+import { batchReplaceSegments, type ReplacementItem } from '../utils/segmentation'
 
 import { confirmDialog, confirmDialogWithCheckbox } from '../utils/naive'
 import { CONFIRM_PROMPTS } from '../utils/confirmKeys'
@@ -56,6 +60,8 @@ interface GallerySession {
   selectedTags: number[]
   tagMatch: 'all' | 'any'
   onlyMissing: boolean
+  /** 只看已收藏图片 */
+  onlyFavorite: boolean
   source: string
   dateFacet: string
   model: string
@@ -79,6 +85,7 @@ const savedSession = readSession<GallerySession>(SESSION_KEY, {
   selectedTags: [],
   tagMatch: 'all',
   onlyMissing: false,
+  onlyFavorite: false,
   source: '',
   dateFacet: '',
   model: '',
@@ -97,6 +104,7 @@ const categoryId = ref<number | null>(savedSession.categoryId)
 const selectedTags = ref<number[]>(savedSession.selectedTags)
 const tagMatch = ref<'all' | 'any'>(savedSession.tagMatch)
 const onlyMissing = ref(savedSession.onlyMissing)
+const onlyFavorite = ref(savedSession.onlyFavorite)
 
 // 分面筛选（来源 / 年月 / 模型 / 方向）—— 每个维度单选，再点一次取消
 const source = ref(savedSession.source)
@@ -153,6 +161,7 @@ const filterBadge = computed(
     (orientation.value ? 1 : 0) +
     (contentRating.value ? 1 : 0) +
     (onlyMissing.value ? 1 : 0) +
+    (onlyFavorite.value ? 1 : 0) +
     (search.value.trim() ? 1 : 0),
 )
 
@@ -174,6 +183,7 @@ const historyKey = computed(() => [
   selectedTags.value.slice().sort((a, b) => a - b).join(','),
   tagMatch.value,
   onlyMissing.value,
+  onlyFavorite.value,
   search.value.trim(),
   source.value,
   dateFacet.value,
@@ -197,6 +207,7 @@ function historyFilterParams() {
     tag_ids: selectedTags.value.join(','),
     tag_match: tagMatch.value,
     missing: onlyMissing.value ? 1 : undefined,
+    favorite: onlyFavorite.value ? true : undefined,
     search: search.value.trim(),
     source: source.value,
     date: dateFacet.value,
@@ -212,6 +223,7 @@ const facetScope = computed(() => ({
   tag_ids: selectedTags.value.join(','),
   tag_match: tagMatch.value,
   missing: onlyMissing.value ? 1 : undefined,
+  favorite: onlyFavorite.value ? true : undefined,
   content_rating: contentRating.value,
 }))
 
@@ -245,7 +257,50 @@ const { data: catData } = useQuery({
   queryFn: () => listCategories({ tree: true, count_scope: 'image' }),
 })
 
-const items = computed<HistoryItem[]>(() => history.value?.items ?? [])
+/** 收藏的乐观覆盖：点击后立即变星，请求失败再回滚；成功后以服务端返回值为准。 */
+const favoriteDrafts = ref<Record<number, boolean>>({})
+/** 正在提交收藏的图片 id：按钮暂时禁用（后端已幂等，这是二道保险）。 */
+const favoritePending = ref<number[]>([])
+
+/**
+ * 分级的乐观覆盖：右键/批量改完立刻换角标。
+ *
+ * 分级是后端派生的（图片覆盖 > 来源提示词 > 安全），本地没有权威值可算，
+ * 所以只保存"我刚设成什么"，等服务端列表回来再以它为准（清除时直接删键）。
+ */
+const ratingDrafts = ref<Record<number, string>>({})
+
+/** 改分级时是否同步来源提示词（默认开：图片页与提示词页一套账）。 */
+const RATING_SYNC_KEY = 'pb.gallery.ratingSyncPrompt'
+const ratingSyncPrompt = ref(true)
+try {
+  ratingSyncPrompt.value = localStorage.getItem(RATING_SYNC_KEY) !== '0'
+} catch {
+  /* localStorage 不可用时保持默认开启 */
+}
+
+function toggleRatingSyncPrompt() {
+  ratingSyncPrompt.value = !ratingSyncPrompt.value
+  try {
+    if (ratingSyncPrompt.value) localStorage.setItem(RATING_SYNC_KEY, '1')
+    else localStorage.setItem(RATING_SYNC_KEY, '0')
+  } catch {
+    /* 忽略 */
+  }
+}
+
+const items = computed<HistoryItem[]>(() => {
+  const rows = history.value?.items ?? []
+  const draftFavs = favoriteDrafts.value
+  const draftRatings = ratingDrafts.value
+  if (!Object.keys(draftFavs).length && !Object.keys(draftRatings).length) return rows
+  return rows.map((it) => {
+    let next = it
+    if (draftFavs[it.id] !== undefined) next = { ...next, is_favorite: draftFavs[it.id] }
+    if (draftRatings[it.id] !== undefined) next = { ...next, content_rating: draftRatings[it.id] }
+    return next
+  })
+})
 const total = computed(() => history.value?.total ?? 0)
 
 /**
@@ -257,9 +312,26 @@ const total = computed(() => history.value?.total ?? 0)
 const route = useRoute()
 const router = useRouter()
 const deepLinkItem = ref<HistoryItem | null>(null)
-/** 灯箱的数据源：深链那张单图，或当前网格这一页。 */
+/**
+ * 灯箱打开时的列表快照。
+ *
+ * 背景刷新（出图完成、窗口重新聚焦）会把新图按「最新优先」插到列表头部，
+ * 灯箱按下标取图时当前图就会被挤成另一张。打开时冻结一份，保证翻页对象稳定；
+ * 网格本身仍照常刷新，关闭灯箱后看到的就是最新列表。
+ */
+const viewerSnapshot = ref<HistoryItem[] | null>(null)
+/**
+ * 灯箱下标（null = 关闭）。
+ *
+ * 声明必须早于下面的深链 watcher：它带 `immediate`，命中缓存时会同步写这个
+ * ref，晚声明就撞上暂时性死区。
+ */
+const lightboxIndex = ref<number | null>(null)
+/** 灯箱的数据源：深链那张单图、打开时的快照，或当前网格这一页。 */
 const viewerItems = computed<HistoryItem[]>(() =>
-  deepLinkItem.value ? [deepLinkItem.value] : items.value,
+  deepLinkItem.value
+    ? [deepLinkItem.value]
+    : (viewerSnapshot.value ?? items.value),
 )
 
 
@@ -278,6 +350,7 @@ function saveSession() {
     selectedTags: selectedTags.value,
     tagMatch: tagMatch.value,
     onlyMissing: onlyMissing.value,
+    onlyFavorite: onlyFavorite.value,
     source: source.value,
     dateFacet: dateFacet.value,
     model: model.value,
@@ -301,6 +374,7 @@ watch(
       selectedTags.value.join(','),
       tagMatch.value,
       onlyMissing.value,
+      onlyFavorite.value,
       source.value,
       dateFacet.value,
       model.value,
@@ -323,37 +397,107 @@ function onGridScroll() {
 /** 图片加载完成前网格高度还会变，恢复要等这一页数据到位。 */
 let scrollRestored = false
 let viewerRestored = false
-watch(items, async () => {
+/** 网格还没被数据撑开时的重试次数（最多 3 帧，避免无休止地滚）。 */
+let scrollRetries = 0
+
+/**
+ * 恢复网格滚动位置。
+ *
+ * 不能只靠 `watch(items)`：从提示词页点「← 返回图片」回来时，列表还在
+ * TanStack 缓存里，挂载瞬间 `items` 就是满的（不会触发变化），后台重取回来
+ * 的数据经深比较后还是同一份引用 —— watcher 一次都不跑，网格就停在最上面。
+ * 所以挂载后再主动试一次，并用「赋值后真的落到位」作为成功判定。
+ */
+async function restoreGridScroll() {
+  if (scrollRestored || !savedSession.scrollTop) return
+  if (!items.value.length) return
+  await nextTick()
+  const el = gridEl.value
+  if (!el) return
+  el.scrollTop = savedSession.scrollTop
+  // 高度还不够时浏览器会把 scrollTop 裁小：隔一帧再试（最多 3 次，别滚个没完）
+  if (el.scrollTop < savedSession.scrollTop && scrollRetries < 3) {
+    scrollRetries += 1
+    requestAnimationFrame(() => void restoreGridScroll())
+    return
+  }
+  scrollRestored = true
+}
+
+watch(items, () => {
   // 刷新后回到上次打开的那张图（按 id 找，不依赖页码下标）
   if (!viewerRestored && savedSession.viewerId) {
     viewerRestored = true
     const idx = items.value.findIndex((it) => it.id === savedSession.viewerId)
-    if (idx >= 0) lightboxIndex.value = idx
-    else saveSession()
+    if (idx >= 0) {
+      // 与手动打开一致：冻结当时的列表，后续刷新不会换掉正在看的图
+      viewerSnapshot.value = items.value.slice()
+      lightboxIndex.value = idx
+    } else saveSession()
   }
-  if (scrollRestored || !savedSession.scrollTop) return
-  scrollRestored = true
-  await nextTick()
-  if (gridEl.value) gridEl.value.scrollTop = savedSession.scrollTop
+  void restoreGridScroll()
 })
 
-/** 深链进来时优先展示那张图，别被会话里"上次开着的灯箱"抢走。 */
+/** 暖缓存直接挂载时 `items` 不会变化，watcher 不触发，这里补一次。 */
+onMounted(() => {
+  void restoreGridScroll()
+})
+
+/**
+ * 在已有数据里按文件名找那条记录：先看网格这一页，再扫 TanStack 缓存里任何一份列表。
+ *
+ * 「← 返回图片」是从提示词页 SPA 跳回来的，那张图必然还躺在刚才的列表缓存里；
+ * 能直接拿到就不必等网络，灯箱可以立刻弹出。
+ */
+function findCachedHistoryItem(filename: string): HistoryItem | null {
+  const fromGrid = items.value.find((it) => it.filename === filename)
+  if (fromGrid) return fromGrid
+  for (const query of queryClient.getQueryCache().getAll()) {
+    const key = query.queryKey
+    if (!Array.isArray(key)) continue
+    if (key[0] !== 'history' && key[0] !== 'prompt-history') continue
+    const page = query.state.data as HistoryPage | undefined
+    const hit = page?.items?.find((it) => it.filename === filename)
+    if (hit) return hit
+  }
+  return null
+}
+
+/**
+ * 深链进来时优先展示那张图，别被会话里"上次开着的灯箱"抢走。
+ *
+ * 分两步：先用手上已有的记录立刻开灯箱（返回图片场景永远是命中），
+ * 再去后端取一份最新记录静默替换 —— 后端的这次往返不再挡在弹窗前面，
+ * 遇到服务端卡顿（列表那条 2~4s 的慢请求）也不会让用户干等。
+ */
 watch(
   () => route.query.image,
   async (filename) => {
     if (typeof filename !== 'string' || !filename) return
     // 用完即抹掉：否则刷新、返回都会再次触发，且没法回到普通画廊地址
     router.replace({ path: '/gallery' })
+
+    const cached = findCachedHistoryItem(filename)
+    if (cached) {
+      viewerRestored = true
+      deepLinkItem.value = cached
+      viewerSnapshot.value = null
+      lightboxIndex.value = 0
+    }
+
     try {
       const hit = await findHistoryItem({ filename })
       if (!hit) {
-        toast.info('这张图还没入库，暂时无法在画廊中查看')
+        if (!cached) toast.info('这张图还没入库，暂时无法在画廊中查看')
         return
       }
       viewerRestored = true
       deepLinkItem.value = hit
+      viewerSnapshot.value = null
       lightboxIndex.value = 0
     } catch (e) {
+      // 缓存已经开出来了就别用报错打断；只有完全没东西可看时才提示
+      if (cached) return
       toast.error(`打开图片失败：${e instanceof Error ? e.message : String(e)}`)
     }
   },
@@ -364,6 +508,7 @@ watch(
 function closeLightbox() {
   lightboxIndex.value = null
   deepLinkItem.value = null
+  viewerSnapshot.value = null
 }
 
 onBeforeUnmount(() => {
@@ -419,15 +564,40 @@ const deleteMutation = useMutation({
 })
 
 const favoriteMutation = useMutation({
-  mutationFn: setImageFavorite,
-  onSuccess: () => {
+  // 传显式目标值：重复点击/重试都只会把状态设成同一个值，不会被 toggle 成反状态
+  mutationFn: (payload: { id: number; favorite: boolean }) =>
+    setImageFavorite(payload.id, favoriteWithPrompt.value, payload.favorite),
+  onMutate: ({ id, favorite }) => {
+    favoriteDrafts.value = { ...favoriteDrafts.value, [id]: favorite }
+    favoritePending.value = [...favoritePending.value, id]
+  },
+  onError: (_err, { id }) => {
+    const next = { ...favoriteDrafts.value }
+    delete next[id]
+    favoriteDrafts.value = next
+  },
+  onSuccess: (data, { id }) => {
+    favoriteDrafts.value = { ...favoriteDrafts.value, [id]: data.is_favorite }
     queryClient.invalidateQueries({ queryKey: ['history'] })
     queryClient.invalidateQueries({ queryKey: ['facets'] })
+    if (data?.prompt_favorited) {
+      queryClient.invalidateQueries({ queryKey: ['prompts'] })
+      toast.success('已收藏图片，并同步收藏关联提示词')
+    }
+  },
+  onSettled: (_data, _err, { id }) => {
+    favoritePending.value = favoritePending.value.filter((x) => x !== id)
   },
 })
 
-async function batchDelete() {
-  const ids = Array.from(selected.value)
+/** 网格里点星标：按当前（可能已被乐观覆盖的）状态取目标值。 */
+function favoriteImage(id: number) {
+  const current = items.value.find((it) => it.id === id)?.is_favorite ?? false
+  favoriteMutation.mutate({ id, favorite: !current })
+}
+
+async function batchDelete(targetIds?: number[]) {
+  const ids = targetIds ?? Array.from(selected.value)
   if (!ids.length) return
   const { confirmed, checked } = await confirmDialogWithCheckbox({
     title: '删除图片记录',
@@ -485,9 +655,22 @@ function openCompare() {
  * 走统一的出图入口 useGenerate.run —— 同样的工作流/画质/画幅设置，
  * 进度照旧用 SSE 跟踪。
  */
-const { workflowPath, orientation: outOrientation, deleteFiles, outputSubfolder } = useSettings()
-const quality = useWorkflowQuality(workflowPath)
-const aspectRatio = useWorkflowAspectRatio(workflowPath)
+const {
+  workflowPath: pageWorkflowPath,
+  orientation: outOrientation,
+  deleteFiles,
+  outputSubfolder,
+  favoriteWithPrompt,
+} = useSettings()
+/**
+ * 画廊自己一份工作流：和提示词页各记各的，别把页面上选的那一个改掉。
+ * 自己那份还没选过时沿用提示词页的选择（只读）——画廊本身没有工作流选择器，
+ * 首次进来不该直接落到「后端默认流」：历史上那是一份要喂图的编辑流，
+ * 用它替换碎片出图会因缺图被 ComfyUI 整批拒绝。
+ */
+const workflowPath = useScopedWorkflow(() => 'gallery', () => pageWorkflowPath.value)
+const quality = useWorkflowQuality(workflowPath, 'gallery')
+const aspectRatio = useWorkflowAspectRatio(workflowPath, 'gallery')
 const { revealImage } = useImageLocation()
 /** 出图提交：单任务订阅 —— `run` / `runText` 都跟踪到终态，busy 期间按钮转圈、防连点。 */
 const { run, runText, busy: regenerating, error: generateError } = useGenerate()
@@ -535,8 +718,19 @@ async function regenerate(target: HistoryItem) {
 }
 /** 画廊向上层抛的事件：跨页跳转（跳到提示词）。 */
 const emit = defineEmits<{
-  (e: 'jump-to-prompt', promptId: number): void
+  (e: 'jump-to-prompt', promptId: number, returnImage?: string): void
 }>()
+
+/**
+ * 从灯箱跳到提示词。
+ *
+ * 带上当前图的文件名，提示词页才能提供「返回图片」并回到这张图；
+ * 不主动关灯箱 —— 离开时保存的会话让浏览器后退也能恢复同一张图。
+ */
+function jumpToPrompt(promptId: number) {
+  const current = lightboxIndex.value !== null ? viewerItems.value[lightboxIndex.value] : null
+  emit('jump-to-prompt', promptId, current?.filename ?? '')
+}
 
 // ---------------- 以这张图为模板重跑 ----------------
 
@@ -558,6 +752,210 @@ async function openRerun(target: HistoryItem) {
   }
 }
 
+// ---------------- 替换碎片重跑 ----------------
+
+/** 免弹窗设置：全局一套（替换清单 + 工作流 + 画质 / 比例），与提示词页隔离。 */
+interface ReplaceRerunConfig {
+  replacements: ReplacementItem[]
+  workflowPath: string
+  quality: string
+  aspectRatio: string
+}
+
+const QUICK_REPLACE_KEY = 'pb.gallery.replaceRerun'
+const quickReplaceEnabled = ref(false)
+try {
+  quickReplaceEnabled.value =
+    localStorage.getItem(`${QUICK_REPLACE_KEY}.enabled`) === '1'
+} catch {
+  /* localStorage 不可用时按关闭处理 */
+}
+
+const replaceModalOpen = ref(false)
+const replaceTarget = ref<HistoryItem | null>(null)
+const replaceJobId = ref<number | null>(null)
+/** 一键重跑用队列模式：提交请求返回即放行，可以连续重跑多张。 */
+const {
+  runBatchReplace: runReplaceBatch,
+  busy: replaceSubmitting,
+  error: replaceError,
+} = useGenerate('', { queue: true })
+
+function readQuickReplaceConfig(): ReplaceRerunConfig | null {
+  try {
+    const raw = localStorage.getItem(`${QUICK_REPLACE_KEY}.config`)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<ReplaceRerunConfig>
+    if (!Array.isArray(parsed.replacements)) return null
+    const replacements = parsed.replacements
+      .filter(
+        (row): row is ReplacementItem =>
+          !!row &&
+          typeof row.type === 'string' &&
+          !!row.type &&
+          typeof row.content === 'string' &&
+          !!row.content.trim(),
+      )
+      .map((row) => ({
+        type: row.type,
+        content: row.content,
+        missing: row.missing === 'append' ? ('append' as const) : ('skip' as const),
+      }))
+    return {
+      replacements,
+      workflowPath: typeof parsed.workflowPath === 'string' ? parsed.workflowPath : '',
+      quality: typeof parsed.quality === 'string' ? parsed.quality : '',
+      aspectRatio: typeof parsed.aspectRatio === 'string' ? parsed.aspectRatio : '',
+    }
+  } catch {
+    return null
+  }
+}
+
+function writeQuickReplaceConfig(config: ReplaceRerunConfig) {
+  try {
+    localStorage.setItem(`${QUICK_REPLACE_KEY}.config`, JSON.stringify(config))
+  } catch {
+    /* localStorage 不可用时忽略 */
+  }
+}
+
+function setQuickReplaceEnabled(value: boolean) {
+  quickReplaceEnabled.value = value
+  try {
+    if (value) localStorage.setItem(`${QUICK_REPLACE_KEY}.enabled`, '1')
+    else localStorage.removeItem(`${QUICK_REPLACE_KEY}.enabled`)
+  } catch {
+    /* localStorage 不可用时忽略 */
+  }
+}
+
+/** 图片可用的提示词 id：直接关联优先，其次替换产物保留的源提示词。 */
+function replacePromptIdOf(target: HistoryItem | null): number | null {
+  if (!target) return null
+  const direct = Number(target.prompt_id ?? 0)
+  if (Number.isFinite(direct) && direct > 0) return direct
+  const params = (target.prompt_params ?? {}) as Record<string, unknown>
+  const source = Number(params.source_prompt_id ?? 0)
+  return Number.isFinite(source) && source > 0 ? source : null
+}
+
+/** 弹窗头部展示用的提示词名：替换产物只有快照里的 source_prompt_name。 */
+function replacePromptNameOf(target: HistoryItem | null): string {
+  if (!target) return ''
+  if (target.prompt_name) return target.prompt_name
+  const params = (target.prompt_params ?? {}) as Record<string, unknown>
+  return typeof params.source_prompt_name === 'string' ? params.source_prompt_name : ''
+}
+
+function openReplaceSettings(target: HistoryItem) {
+  replaceTarget.value = target
+  replaceJobId.value = null
+  replaceModalOpen.value = true
+}
+
+/** 工具栏普通点击：免弹窗开启就直接跑，0 配置也跑（原提示词 + 当前工作流）。 */
+function openReplaceRerun(target: HistoryItem) {
+  if (!replacePromptIdOf(target)) {
+    toast.info('这张图没有关联提示词，无法按替换设置重跑')
+    return
+  }
+  if (!quickReplaceEnabled.value) {
+    openReplaceSettings(target)
+    return
+  }
+  // 没保存过设置也别拦：空清单 = 不做替换，沿用当前工作流即可出图
+  const config = readQuickReplaceConfig() ?? {
+    replacements: [],
+    workflowPath: workflowPath.value,
+    quality: '',
+    aspectRatio: '',
+  }
+  void quickReplace(target, config)
+}
+
+function onQuickReplaceConfig(config: ReplaceRerunConfig) {
+  writeQuickReplaceConfig(config)
+}
+
+/** 随机种子：连续点击每次都能出不同的图。 */
+function randomSeed(): number {
+  return Math.floor(Math.random() * (2 ** 32 - 2)) + 1
+}
+
+async function quickReplace(target: HistoryItem, config: ReplaceRerunConfig) {
+  const promptId = replacePromptIdOf(target)
+  if (!promptId) return
+  // 设置里没存工作流就用画廊当前选的，别因为"0 配置"把人拦在门外
+  const wfPath = config.workflowPath || workflowPath.value
+  if (!wfPath) {
+    toast.error('还没有选工作流，请先在画廊选一个')
+    openReplaceSettings(target)
+    return
+  }
+  try {
+    const detail = await apiGet<{ prompt?: string }>(`/api/prompts/${promptId}`)
+    const text = typeof detail?.prompt === 'string' ? detail.prompt : ''
+    if (!text.trim()) {
+      toast.error('读取提示词正文失败，无法重跑')
+      return
+    }
+    // 空清单 = 原提示词直接出图；有清单才走替换，没命中也退回原文而不是报错
+    let finalText = text
+    if (config.replacements.length) {
+      const outcomes = await batchReplaceSegments([{ id: promptId, text }], config.replacements)
+      const replaced = outcomes.get(promptId)?.replaced
+      if (replaced !== null && replaced !== undefined) finalText = replaced
+    }
+    const sameWorkflow = wfPath === workflowPath.value
+    const jobId = await runReplaceBatch(
+      [{ promptId, seed: randomSeed(), promptOverride: finalText }],
+      {
+        workflowPath: wfPath,
+        quality: config.quality || '1.0x',
+        orientation: sameWorkflow && caps.value.orientation ? outOrientation.value : 'keep',
+        aspectRatio:
+          config.aspectRatio || (sameWorkflow ? aspectRatio.value || defaultRatio.value : ''),
+        title: '按替换设置重跑',
+      },
+    )
+    if (jobId) toast.success('已提交重跑，可在「任务」页看进度')
+    else toast.error(replaceError.value || '提交失败，请检查工作流设置')
+  } catch (e) {
+    toast.error(`重跑失败：${formatApiError(e)}`)
+  }
+}
+
+async function onReplaceSubmit(payload: {
+  types: string[]
+  workflowPath: string
+  quality?: string
+  aspectRatio?: string
+  items: Array<{ promptId: number; seed: number | null; promptOverride: string }>
+}) {
+  if (!payload.workflowPath) {
+    toast.error('请先选择工作流')
+    return
+  }
+  if (!payload.items.length) return
+  // 弹窗里可能临时换了工作流：能力按它判断，别拿画廊自己那一个的 caps 套
+  const wfCaps = allWorkflows.value.find((w) => w.path === payload.workflowPath)?.caps
+  const jobId = await runReplaceBatch(payload.items, {
+    workflowPath: payload.workflowPath,
+    quality: payload.quality || '1.0x',
+    orientation: (wfCaps ?? caps.value).orientation ? outOrientation.value : 'keep',
+    aspectRatio: payload.aspectRatio || defaultRatio.value,
+    title: '替换碎片出图',
+  })
+  if (jobId) {
+    // 弹窗不关：切到「任务与结果」页签，继续看进度与出图
+    replaceJobId.value = jobId
+    toast.success('已提交替换任务')
+  } else {
+    toast.error(replaceError.value || '提交失败，请检查工作流设置')
+  }
+}
+
 /**
  * 批量给选中的图片打标签 / 分类（旧版 bulkAddTag / bulkAddCategory）。
  *
@@ -567,7 +965,8 @@ async function openRerun(target: HistoryItem) {
 const bulkOpen = ref(false)
 const bulkTagId = ref<number | null>(null)
 const bulkCatId = ref<number | null>(null)
-const bulkRating = ref<'nsfw' | 'safe' | ''>('')
+/** '' = 还没选；`clear` = 清除覆盖（与"没选"区分开，下拉才能表达四种动作） */
+const bulkRating = ref<'nsfw' | 'pending' | 'safe' | 'clear' | ''>('')
 const bulkBusy = ref(false)
 
 const { data: bulkTags } = useQuery({
@@ -644,23 +1043,179 @@ async function applyBulkCat() {
   await applyBulk(`/api/images/{id}/categories/${bulkCatId.value}`, '分类')
 }
 
-/** 批量标分级：一次请求写完全部选中项（逐张 PUT 会把对话框卡住）。 */
+// ---------------- 内容分级（右键菜单 / 批量条） ----------------
+
+/** 提交中标记：分级写入是"一次请求写一批"，连点会写出互相覆盖的多笔。 */
+const ratingBusy = ref(false)
+
+/**
+ * 右击的那张图若在已选集合里，命令作用于整批。
+ *
+ * 资源管理器 / 图库的通行惯例：先框选、再右击其中一张、批量操作。
+ * 没选中时只影响这一张，不会莫名其妙改到别的图上。
+ */
+function ratingTargets(item: HistoryItem): number[] {
+  return selected.value.has(item.id) ? Array.from(selected.value) : [item.id]
+}
+
+function ratingLabel(rating: ImageRating): string {
+  if (rating === 'nsfw') return '18+'
+  if (rating === 'pending') return '待确认'
+  if (rating === 'safe') return '安全'
+  return '未标记'
+}
+
+/**
+ * 把一批图设成某个分级（`''` = 清除覆盖，回落到派生口径）。
+ *
+ * 后端会顺手把同一分级写给来源提示词（`ratingSyncPrompt` 控制），
+ * 所以提示词页、安全模式、以后新出的图看到的都是同一个结论。
+ */
+async function applyRating(ids: number[], rating: ImageRating) {
+  if (!ids.length || ratingBusy.value) return
+  ratingBusy.value = true
+  // 记下改前的值，失败时整体回滚（成功则等列表刷新后以服务端为准）
+  const previous = new Map<number, string | undefined>()
+  for (const id of ids) previous.set(id, ratingDrafts.value[id])
+  const drafts = { ...ratingDrafts.value }
+  for (const id of ids) drafts[id] = rating
+  ratingDrafts.value = drafts
+  try {
+    const res = await setImagesRating(ids, rating, ratingSyncPrompt.value)
+    const scope = ids.length > 1 ? ` ${ids.length} 张图片` : '这张图片'
+    const tail = res.prompts_updated ? `，同步 ${res.prompts_updated} 条提示词` : ''
+    if (rating === '') {
+      toast.success(`已清除${scope}的分级覆盖${tail}`)
+      // 清除后是后端算出来的派生值，本地推不出来：删掉草稿让列表回填
+      const cleaned = { ...ratingDrafts.value }
+      for (const id of ids) delete cleaned[id]
+      ratingDrafts.value = cleaned
+    } else {
+      toast.success(`已把${scope}标为${ratingLabel(rating)}${tail}`)
+    }
+    queryClient.invalidateQueries({ queryKey: ['history'] })
+    queryClient.invalidateQueries({ queryKey: ['facets'] })
+    // 提示词分级跟着变了：不刷提示词页，那边会停在旧角标上
+    queryClient.invalidateQueries({ queryKey: ['prompts'] })
+  } catch (e) {
+    const rolled = { ...ratingDrafts.value }
+    for (const [id, prev] of previous) {
+      if (prev === undefined) delete rolled[id]
+      else rolled[id] = prev
+    }
+    ratingDrafts.value = rolled
+    toast.error(`分级设置失败：${formatApiError(e)}`)
+  } finally {
+    ratingBusy.value = false
+  }
+}
+
+/** 批量条：直接对当前选中生效，不用再开面板。 */
+function applySelectionRating(rating: ImageRating) {
+  void applyRating(Array.from(selected.value), rating)
+}
+
+/** 批量面板里的分级：下拉选完点按钮再提交（`clear` 映射成空串）。 */
 async function applyBulkRating() {
-  const rating = bulkRating.value
+  const choice = bulkRating.value
   const ids = Array.from(selected.value)
-  if (!rating || !ids.length) return
+  if (!choice || !ids.length) return
   bulkBusy.value = true
   try {
-    const res = await batchSetAssetOverrides('image', ids.map(String), { rating })
-    toast.success(`已把 ${res.updated} 张图片标为${rating === 'nsfw' ? '18+' : '安全'}`)
-    bulkOpen.value = false
+    await applyRating(ids, choice === 'clear' ? '' : choice)
     bulkRating.value = ''
-    queryClient.invalidateQueries({ queryKey: ['history'] })
-  } catch (e) {
-    toast.error(`标记失败：${e instanceof Error ? e.message : String(e)}`)
+    bulkOpen.value = false
   } finally {
     bulkBusy.value = false
   }
+}
+
+// ---------------- 右键菜单 ----------------
+
+interface ContextTarget {
+  item: HistoryItem
+  index: number
+  x: number
+  y: number
+}
+
+const ctxMenu = ref<ContextTarget | null>(null)
+
+function openContextMenu(payload: ContextTarget) {
+  ctxMenu.value = payload
+}
+
+function closeContextMenu() {
+  ctxMenu.value = null
+}
+
+const ctxMenuTitle = computed(() => {
+  const ctx = ctxMenu.value
+  if (!ctx) return ''
+  const count = ratingTargets(ctx.item).length
+  return count > 1 ? `已选 ${count} 张 · 命令作用于整批` : ctx.item.filename
+})
+
+/** 分级条目右侧的说明：让人一眼看出"这一下会改几张、要不要动提示词"。 */
+const ctxRatingHint = computed(() => {
+  const ctx = ctxMenu.value
+  if (!ctx) return ''
+  const count = ratingTargets(ctx.item).length
+  const scope = count > 1 ? `${count} 张` : ''
+  const sync = ratingSyncPrompt.value ? '同步提示词' : '仅图片'
+  return scope ? `${scope} · ${sync}` : sync
+})
+
+const ctxMenuItems = computed<ContextMenuItem[]>(() => {
+  const ctx = ctxMenu.value
+  if (!ctx) return []
+  const targets = ratingTargets(ctx.item)
+  const current = ratingDrafts.value[ctx.item.id] ?? ctx.item.content_rating
+  const selectedHere = selected.value.has(ctx.item.id)
+  return [
+    { key: 'rating:nsfw', label: '标为 18+', hint: ctxRatingHint.value, checked: current === 'nsfw' },
+    {
+      key: 'rating:pending',
+      label: '标为待确认',
+      hint: ctxRatingHint.value,
+      checked: current === 'pending',
+    },
+    { key: 'rating:safe', label: '标为安全', hint: ctxRatingHint.value, checked: current === 'safe' },
+    {
+      key: 'rating:clear',
+      label: '清除分级覆盖',
+      hint: '回落提示词 / 关键词',
+      separatorBefore: true,
+    },
+    { key: 'open', label: '在灯箱中打开', separatorBefore: true },
+    { key: 'select', label: selectedHere ? '取消选择这张' : '选择这张' },
+    { key: 'favorite', label: ctx.item.is_favorite ? '取消收藏' : '收藏' },
+    { key: 'locate', label: '在资源管理器中定位' },
+    { key: 'copy-name', label: '复制文件名' },
+    {
+      key: 'delete',
+      label: targets.length > 1 ? `删除选中的 ${targets.length} 张` : '删除这张',
+      danger: true,
+      separatorBefore: true,
+    },
+  ]
+})
+
+function onContextSelect(key: string) {
+  const ctx = ctxMenu.value
+  if (!ctx) return
+  const targets = ratingTargets(ctx.item)
+  if (key.startsWith('rating:')) {
+    const value = key.slice('rating:'.length)
+    void applyRating(targets, (value === 'clear' ? '' : value) as ImageRating)
+    return
+  }
+  if (key === 'open') openLightbox(ctx.index)
+  else if (key === 'select') toggleSelect(ctx.item.id)
+  else if (key === 'favorite') favoriteImage(ctx.item.id)
+  else if (key === 'locate') void revealImage(ctx.item)
+  else if (key === 'copy-name') void copyFilename(ctx.item.filename)
+  else if (key === 'delete') void batchDelete(targets)
 }
 
 async function applyBulk(pathTemplate: string, label: string, body?: Record<string, unknown>) {
@@ -687,18 +1242,34 @@ async function applyBulk(pathTemplate: string, label: string, body?: Record<stri
   }
   queryClient.invalidateQueries({ queryKey: ['history'] })
 }
-const lightboxIndex = ref<number | null>(null)
-// 打开/关闭灯箱都写进会话，刷新后按 id 恢复
+// 打开/关闭灯箱都写进会话，刷新后按 id 恢复（ref 在深链 watcher 之前已声明）
 watch(lightboxIndex, saveSession)
-
 /** 灯箱里要能直接选工作流（投喂给工作流处理）。 */
-const { workflows, allWorkflows } = useWorkflows()
-/** 重跑用的是提示词页的工作流；不支持画质/横竖时不发无效参数。 */
+const { workflows, allWorkflows } = useWorkflows(workflowPath)
+/**
+ * 自愈：早先版本会把「后端默认流」写进画廊这份记忆，而它可能是一份要喂图的
+ * 编辑流 —— 画廊只会按提示词出图（再抽一张 / 替换碎片），选中它必然缺图。
+ * 只清一次（清空后自动回落到提示词页那份），之后以用户的显式选择为准。
+ */
+let galleryWorkflowHealed = false
+watch(
+  allWorkflows,
+  (list) => {
+    if (galleryWorkflowHealed || !list.length) return
+    galleryWorkflowHealed = true
+    const row = list.find((w) => w.path === workflowPath.value)
+    if (row && (Number(row.image_slots) || 0) > 0) workflowPath.value = ''
+  },
+  { immediate: true },
+)
+/** 重跑用的是画廊自己记的工作流；不支持画质/横竖时不发无效参数。 */
 const { caps, defaultRatio } = useWorkflowCaps(workflowPath, allWorkflows, aspectRatio)
 const lightboxOpen = computed(() => lightboxIndex.value !== null)
 
 function openLightbox(index: number) {
   deepLinkItem.value = null
+  // 冻结打开时的列表：背景刷新新增图片也不会把当前图换掉
+  viewerSnapshot.value = items.value.slice()
   lightboxIndex.value = index
 }
 
@@ -722,6 +1293,17 @@ function toggleMissing() {
   page.value = 1
 }
 
+/** 只看已收藏图片：与「只看文件缺失」并列的状态筛选。 */
+function toggleFavoriteFilter() {
+  onlyFavorite.value = !onlyFavorite.value
+  page.value = 1
+}
+
+/** 收藏图片时是否同步收藏关联提示词（持久化到本机设置）。 */
+function toggleFavoriteWithPrompt() {
+  favoriteWithPrompt.value = !favoriteWithPrompt.value
+}
+
 // ---------------- 清理失效 ----------------
 
 const toast = useToast()
@@ -733,12 +1315,15 @@ const syncing = ref(false)
  *
  * 页面加载/点刷新时各跑一次增量扫描：新图不再需要等后台每 30 秒的定时同步。
  * 只有确实新增了记录才重拉列表，避免每次进画廊都多一次请求。
+ *
+ * `force=true`（「重新扫描」）绕过后端 20 秒节流：一次真扫要拉 ComfyUI 的
+ * /history（约 1.2s），连点刷新没必要每次都问，所以默认走节流。
  */
-async function syncNewImages(showToast = false) {
+async function syncNewImages(showToast = false, force = false) {
   if (syncing.value) return
   syncing.value = true
   try {
-    const result = await syncImagesLight()
+    const result = await syncImagesLight(force)
     if (result.added > 0) {
       // 手动刷新发现新图时回到第 1 页，否则用户停在旧页码看不到它们
       if (showToast && page.value !== 1) page.value = 1
@@ -746,7 +1331,9 @@ async function syncNewImages(showToast = false) {
       queryClient.invalidateQueries({ queryKey: ['facets'] })
       if (showToast) toast.success(`发现 ${result.added} 张新图`)
     } else if (showToast) {
-      toast.info(result.busy ? '后台正在扫描，请稍后再试' : '没有发现新图')
+      if (result.busy) toast.info('后台正在扫描，请稍后再试')
+      else if (result.throttled) toast.info('刚刚才扫过，已直接返回；点「重新扫描」可强制再扫')
+      else toast.info('没有发现新图')
     }
   } catch (e) {
     if (showToast) {
@@ -888,6 +1475,7 @@ function clearFilters() {
   categoryId.value = null
   tagMatch.value = 'all'
   onlyMissing.value = false
+  onlyFavorite.value = false
   search.value = ''
   contentRating.value = ''
   page.value = 1
@@ -906,6 +1494,7 @@ function clearFilters() {
       :selected-tags="selectedTags"
       :tag-match="tagMatch"
       :only-missing="onlyMissing"
+      :only-favorite="onlyFavorite"
       :facets="facets"
       :source="source"
       :date-facet="dateFacet"
@@ -916,6 +1505,7 @@ function clearFilters() {
       @toggle-tag="toggleTag"
       @update:tag-match="setTagMatch"
       @toggle-missing="toggleMissing"
+      @toggle-favorite="toggleFavoriteFilter"
       @clear-tags="selectedTags = []; page = 1"
       @clear-filters="clearFilters"
       @toggle-facet="toggleFacet"
@@ -964,10 +1554,18 @@ function clearFilters() {
         <button
           class="btn btn-sm"
           :disabled="syncing"
-          title="扫描本地 output 目录，加载新图"
+          title="扫描本地 output 目录，加载新图（20 秒内重复点会直接用上次结果）"
           @click="syncNewImages(true)"
         >
           {{ syncing ? '刷新中…' : '刷新' }}
+        </button>
+        <button
+          class="btn btn-sm"
+          :disabled="syncing"
+          title="跳过节流，立即重新扫描磁盘与 ComfyUI 历史"
+          @click="syncNewImages(true, true)"
+        >
+          重新扫描
         </button>
         <select
           v-model="contentRating"
@@ -980,6 +1578,15 @@ function clearFilters() {
           <option value="pending">待确认</option>
           <option value="nsfw">18+</option>
         </select>
+        <button
+          class="btn btn-sm"
+          :class="{ active: favoriteWithPrompt }"
+          :aria-pressed="favoriteWithPrompt"
+          :title="favoriteWithPrompt ? '收藏图片时会同步收藏关联提示词（点击关闭）' : '收藏图片时同时收藏关联提示词（记住选择）'"
+          @click="toggleFavoriteWithPrompt"
+        >
+          ★ 同步提示词
+        </button>
         <select v-model="sortBy" class="mini-select" title="排序">
           <option value="newest">最新优先</option>
           <option value="oldest">最旧优先</option>
@@ -992,6 +1599,7 @@ function clearFilters() {
           <option :value="30">30 / 页</option>
           <option :value="60">60 / 页</option>
           <option :value="120">120 / 页</option>
+          <option :value="1000">1000 / 页</option>
         </select>
         <button
           class="btn btn-sm"
@@ -1026,13 +1634,61 @@ function clearFilters() {
         </button>
         <button class="btn btn-sm" @click="clearSelection">取消选择</button>
         <span class="spacer" />
+        <span class="bulk-rating">
+          <span class="bulk-rating-label">分级</span>
+          <button
+            class="btn btn-sm"
+            :disabled="ratingBusy"
+            title="标为 18+（安全模式隐藏）"
+            @click="applySelectionRating('nsfw')"
+          >
+            18+
+          </button>
+          <button
+            class="btn btn-sm"
+            :disabled="ratingBusy"
+            title="标为待确认（安全模式同样隐藏，等确认后再放行）"
+            @click="applySelectionRating('pending')"
+          >
+            待确认
+          </button>
+          <button
+            class="btn btn-sm"
+            :disabled="ratingBusy"
+            title="标为安全（安全模式可见）"
+            @click="applySelectionRating('safe')"
+          >
+            安全
+          </button>
+          <button
+            class="btn btn-sm"
+            :disabled="ratingBusy"
+            title="清除分级覆盖，回落到来源提示词 / 关键词判定"
+            @click="applySelectionRating('')"
+          >
+            清除
+          </button>
+        </span>
+        <button
+          class="btn btn-sm"
+          :class="{ active: ratingSyncPrompt }"
+          :aria-pressed="ratingSyncPrompt"
+          :title="
+            ratingSyncPrompt
+              ? '改分级时会同步来源提示词（同一提示词下的其它图也会跟着变）。点击改成只改图片'
+              : '只改选中的图片，不动来源提示词（提示词页仍是原分级）。点击开启同步'
+          "
+          @click="toggleRatingSyncPrompt"
+        >
+          ⇄ 同步提示词
+        </button>
         <button class="btn btn-sm" @click="openCompare">对比</button>
         <button class="btn btn-sm" @click="bulkOpen = true">打标签/分类</button>
         <button class="btn btn-sm" title="为全库缺少分类/标签的图片补齐" @click="backfillTaxonomy">
           补齐全库分类
         </button>
         <button class="btn btn-sm" @click="batchDownload">下载选中</button>
-        <button class="btn btn-sm danger" :disabled="deleteMutation.isPending.value" @click="batchDelete">
+        <button class="btn btn-sm danger" :disabled="deleteMutation.isPending.value" @click="batchDelete()">
           {{ deleteMutation.isPending.value ? '删除中…' : '删除选中' }}
         </button>
       </div>
@@ -1046,14 +1702,26 @@ function clearFilters() {
           :density="density"
           :skeleton-count="skeletonCount"
           :selected="selected"
+          :favorite-pending="favoritePending"
           @open="openLightbox"
           @toggle-select="toggleSelect"
-          @favorite="favoriteMutation.mutate"
+          @favorite="favoriteImage"
           @locate="revealImage"
           @copy-filename="copyFilename"
+          @context-menu="openContextMenu"
         />
       </div>
     </section>
+
+    <ContextMenu
+      :open="ctxMenu !== null"
+      :x="ctxMenu?.x ?? 0"
+      :y="ctxMenu?.y ?? 0"
+      :title="ctxMenuTitle"
+      :items="ctxMenuItems"
+      @select="onContextSelect"
+      @close="closeContextMenu"
+    />
 
     <Transition name="lightbox-fade">
       <Lightbox
@@ -1063,11 +1731,16 @@ function clearFilters() {
         :workflows="workflows"
         :regenerating="regenerating"
         can-rerun
+        can-replace-rerun
+        :quick-replace-enabled="quickReplaceEnabled"
+        :replace-rerunning="replaceSubmitting"
         @update:index="lightboxIndex = $event"
         @close="closeLightbox"
         @regenerate="regenerate"
         @rerun="openRerun"
-        @jump-to-prompt="(id) => { closeLightbox(); emit('jump-to-prompt', id) }"
+        @replace-rerun="openReplaceRerun"
+        @replace-rerun-settings="openReplaceSettings"
+        @jump-to-prompt="jumpToPrompt"
         @changed="queryClient.invalidateQueries({ queryKey: ['history'] })"
       />
     </Transition>
@@ -1079,7 +1752,35 @@ function clearFilters() {
       raised
       :prompt-id="null"
       prompt-name=""
+      :fallback-workflow="workflowPath"
       @close="trialRerunOpen = false"
+    />
+
+    <BatchReplaceModal
+      :open="replaceModalOpen"
+      :search="''"
+      :category-id="null"
+      :tag-ids="[]"
+      :tag-match="'all'"
+      :fragment-types="[]"
+      :fragment-match="'has'"
+      :favorite-only="false"
+      :selected-ids="[]"
+      :workflow-path="workflowPath"
+      :lock-prompt-id="replacePromptIdOf(replaceTarget)"
+      :lock-prompt-name="replacePromptNameOf(replaceTarget)"
+      :job-id="replaceJobId"
+      storage-mode="gallery"
+      show-quick-toggle
+      raised
+      :submitting="replaceSubmitting"
+      :quick-mode="quickReplaceEnabled"
+      @close="replaceModalOpen = false"
+      @submit="onReplaceSubmit"
+      @update:quick-mode="setQuickReplaceEnabled"
+      @quick-config="onQuickReplaceConfig"
+      @go-jobs="replaceModalOpen = false; router.push('/jobs')"
+      @jump-to-prompt="(id) => { replaceModalOpen = false; jumpToPrompt(id) }"
     />
 
     <CompareModal
@@ -1095,7 +1796,9 @@ function clearFilters() {
           <select v-model="bulkRating" class="bulk-select">
             <option value="">选择分级…</option>
             <option value="nsfw">18+（安全模式隐藏）</option>
+            <option value="pending">待确认（安全模式也隐藏）</option>
             <option value="safe">安全</option>
+            <option value="clear">清除覆盖（回落提示词 / 关键词）</option>
           </select>
           <button
             class="btn btn-sm"
@@ -1103,6 +1806,20 @@ function clearFilters() {
             @click="applyBulkRating"
           >
             应用到选中的 {{ selectedCount }} 张
+          </button>
+        </div>
+        <div class="bulk-row">
+          <span class="bulk-label">同步</span>
+          <span class="bulk-hint">
+            分级会同步给来源提示词；同一提示词下的其它图片也会跟着变
+          </span>
+          <button
+            class="btn btn-sm"
+            :class="{ active: ratingSyncPrompt }"
+            :aria-pressed="ratingSyncPrompt"
+            @click="toggleRatingSyncPrompt"
+          >
+            {{ ratingSyncPrompt ? '⇄ 已同步' : '仅改图片' }}
           </button>
         </div>
         <div class="bulk-row">
@@ -1263,6 +1980,20 @@ function clearFilters() {
 
 .bulk-count b {
   color: var(--accent-link);
+}
+
+/* 批量条里的分级快捷按钮：四个挤在一起，用一条细竖线与后面的操作分开 */
+.bulk-rating {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--gap-xs);
+  padding-right: var(--gap-sm);
+  border-right: 1px solid var(--border);
+}
+
+.bulk-rating-label {
+  font-size: var(--fs-xs);
+  color: var(--muted);
 }
 
 .btn.danger {

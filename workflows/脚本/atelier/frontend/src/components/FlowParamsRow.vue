@@ -11,18 +11,20 @@ import type { WorkflowRow } from '../composables/useWorkflows'
 /**
  * 横评的逐流参数行：每个勾选的工作流各自一套比例与画质档。
  *
- * 试跑弹窗与详情页横评共用同一份实现。比例 / 画质沿用「按工作流记忆」的
- * 同一份存储（`pb.aspectRatio:<path>`、`pb.quality:<path>`），所以这里改完，
- * 单跑与下次横评的默认值都跟着变，不需要再维护一套横评专用偏好。
+ * 试跑弹窗与详情页横评共用同一份实现。比例 / 画质沿用「按作用域 + 工作流记忆」的
+ * 同一份存储（`pb.aspectRatio.<scope>:<path>`、`pb.quality.<scope>:<path>`），
+ * 所以这里改完，**同一入口**的单跑与下次横评都跟着变，但不会串到别的页面。
+ * `scope` 由调用方给（详情页传提示词页，试片面板传试跑 / 重跑）。
  */
 const props = defineProps<{
   path: string
   workflows: WorkflowRow[]
+  scope?: string
 }>()
 
 const pathRef = computed(() => props.path)
-const ratio = useWorkflowAspectRatio(pathRef)
-const quality = useWorkflowQuality(pathRef)
+const ratio = useWorkflowAspectRatio(pathRef, () => props.scope)
+const quality = useWorkflowQuality(pathRef, () => props.scope)
 const allWorkflows = computed(() => props.workflows)
 const { caps, qualityOptions, aspectRatios, defaultRatio } = useWorkflowCaps(
   pathRef, allWorkflows, ratio,

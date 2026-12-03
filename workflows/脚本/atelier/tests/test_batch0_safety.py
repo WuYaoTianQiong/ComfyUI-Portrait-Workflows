@@ -208,3 +208,57 @@ def test_batch_replace_detaches_from_source_prompt(api, seed_prompt, monkeypatch
         assert json.loads(row.prompt_params)["source"] == "batch_replace"
     finally:
         image_path.unlink(missing_ok=True)
+
+
+def test_compute_skips_history_probe_for_queued_and_running_pids(api, monkeypatch):
+    """排队 / 运行中的 pid 不该逐条补查 `/history/{pid}`。
+
+    `_compute` 是按任务各调一次，横评一次提交 8 个 job 就是单轮 8 次串行外呼；
+    ComfyUI 忙时每次 2-5s，写者线程被拖住，前端进度就成了几十秒一跳。
+    """
+    from app.services import job_state
+
+    queued_id = job_state.create_job(
+        "single", "排队任务",
+        [{"prompt_id": 0, "comfyui_prompt_id": "pid-q", "status": "submitted"}],
+        "", "portrait", "1.0x",
+    )
+    unknown_id = job_state.create_job(
+        "single", "状态未知任务",
+        [{"prompt_id": 0, "comfyui_prompt_id": "pid-x", "status": "running"}],
+        "", "portrait", "1.0x",
+    )
+
+    probed: list[str] = []
+
+    def fake_probe(pid):
+        probed.append(pid)
+        return None
+
+    # `_compute` 用的是 job_state 里 import 进来的名字，所以补丁要打在 job_state 上
+    monkeypatch.setattr(job_state, "get_history_for_prompt", fake_probe)
+
+    snap = job_state.ComfySnapshot(
+        queue={}, history={}, running=set(), pending={"pid-q"},
+        progress=None, current_pid=None,
+    )
+
+    job_state.refresh_job(queued_id, snap)
+    assert probed == [], "排队中的 pid 不该补查历史"
+
+    snap = job_state.ComfySnapshot(
+        queue={}, history={}, running={"pid-x"}, pending=set(),
+        progress=None, current_pid="pid-x",
+    )
+    job_state.refresh_job(unknown_id, snap)
+    assert probed == [], "运行中的 pid 不该补查历史"
+
+    # 既不在队列也不在历史 → 才需要按 pid 精确补一次（可能刚好跑完）
+    snap = job_state.ComfySnapshot(
+        queue={}, history={}, running=set(), pending=set(),
+        progress=None, current_pid=None,
+    )
+    job_state.refresh_job(unknown_id, snap)
+    assert probed == ["pid-x"]
+
+    assert job_state.read_snapshot(queued_id)["items"][0]["status"] == "submitted"

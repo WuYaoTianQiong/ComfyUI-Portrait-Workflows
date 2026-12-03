@@ -43,8 +43,8 @@ watch(
 )
 
 const { upscaleWorkflowPath: workflowPath } = useSettings()
-const { workflows, allWorkflows } = useWorkflows()
-const quality = useWorkflowQuality(workflowPath)
+const { workflows, allWorkflows } = useWorkflows(workflowPath)
+const quality = useWorkflowQuality(workflowPath, 'upscale')
 const { caps, qualityOptions } = useWorkflowCaps(workflowPath, allWorkflows)
 const { busy: submitting, job: activeJob, error: submitError, submitAndTrack } =
   useGenerate('', { queue: true })

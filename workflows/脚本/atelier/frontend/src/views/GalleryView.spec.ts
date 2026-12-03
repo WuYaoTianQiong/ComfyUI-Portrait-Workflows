@@ -26,6 +26,14 @@ vi.mock('../composables/useRerunDraft', () => ({
   ),
 }))
 
+/**
+ * 画廊列表的 mock 数据。用例里可以增删，用来模拟「灯箱打开后后台刷新」。
+ * vi.mock 会被提升到文件顶部，必须用 vi.hoisted 共享这份可变状态。
+ */
+const { historyRows } = vi.hoisted(() => ({
+  historyRows: [] as Array<Record<string, unknown>>,
+}))
+
 vi.mock('../api/client', () => ({
   newIdempotencyKey: () => 'test-idem',
   apiGet: vi.fn(async (path: string) => {
@@ -62,11 +70,8 @@ vi.mock('../api/client', () => ({
       }
     }
     return {
-      items: [
-        { id: 1, filename: 'a.png', subfolder: '', img_type: 'output', view_url: '', is_favorite: false, missing: false, created_at: '', captured_at: '', source: 'local', prompt_name: '', prompt_params: null, categories: [], tags: [] },
-        { id: 2, filename: 'b.png', subfolder: '', img_type: 'output', view_url: '', is_favorite: false, missing: false, created_at: '', captured_at: '', source: 'local', prompt_name: '', prompt_params: null, categories: [], tags: [] },
-      ],
-      total: 2,
+      items: historyRows,
+      total: historyRows.length,
       page: 1,
       page_size: 60,
     }
@@ -116,6 +121,18 @@ function businessPostCalls() {
     ([path]) => String(path) !== '/api/images/sync/light',
   )
 }
+
+/** 列表默认两条记录；需要模拟新增时直接往 historyRows 里插。 */
+function baseHistoryRows() {
+  return [
+    { id: 1, filename: 'a.png', subfolder: '', img_type: 'output', view_url: '', is_favorite: false, missing: false, created_at: '', captured_at: '', source: 'local', prompt_name: '', prompt_params: null, categories: [], tags: [] },
+    { id: 2, filename: 'b.png', subfolder: '', img_type: 'output', view_url: '', is_favorite: false, missing: false, created_at: '', captured_at: '', source: 'local', prompt_name: '', prompt_params: null, categories: [], tags: [] },
+  ]
+}
+
+/** 最近一次 mountView 的 queryClient，用例里用来触发后台刷新。 */
+let testQueryClient: QueryClient | null = null
+
 describe('GalleryView 清理失效', () => {
   beforeEach(() => {
     vi.mocked(apiPost).mockClear()
@@ -123,18 +140,31 @@ describe('GalleryView 清理失效', () => {
     useToast().toasts.value = []
     // 会话状态会跨用例保留，先清空再断言默认行为
     store.clear()
+    // 收藏联动是全局设置，用例之间要复位
+    useSettings().favoriteWithPrompt.value = false
+    // 每个用例都从默认两条记录开始
+    historyRows.splice(0, historyRows.length, ...baseHistoryRows())
+    testQueryClient = null
   })
 
-  async function mountView() {
+  /** `shared` 用于模拟「同一会话里离开再回来」：缓存与路由沿用上一份。 */
+  async function mountView(shared?: { queryClient?: QueryClient; path?: string }) {
+    const queryClient = shared?.queryClient ?? new QueryClient()
+    testQueryClient = queryClient
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/', component: { template: '<div />' } }, { path: '/gallery', component: { template: '<div />' } }],
+    })
+    if (shared?.path) {
+      await router.push(shared.path)
+      await router.isReady()
+    }
     const wrapper = mount(GalleryView, {
       global: {
       plugins: [
-        [VueQueryPlugin, { queryClient: new QueryClient() }],
+        [VueQueryPlugin, { queryClient }],
         // 画廊会读 route.query.image（深链定位），没有 router 会直接抛错
-        createRouter({
-          history: createMemoryHistory(),
-          routes: [{ path: '/', component: { template: '<div />' } }, { path: '/gallery', component: { template: '<div />' } }],
-        }),
+        router,
       ],
       // Modal 用 Teleport 渲染到 body，测试里要 stub 掉才能在 wrapper 内查到
       stubs: { teleport: true },
@@ -260,6 +290,43 @@ describe('GalleryView 清理失效', () => {
       .mock.calls.filter((c) => String(c[0]).includes('/api/images/ids'))
     expect(idsCalls.length).toBe(1)
   })
+  it('侧栏「只看已收藏」写入 favorite=true', async () => {
+    const wrapper = await mountView()
+    const label = wrapper.findAll('label.check').find((l) => l.text().includes('只看已收藏'))
+    expect(label).toBeTruthy()
+
+    await label!.find('input').setValue(true)
+    await flushPromises()
+
+    const historyCalls = vi
+      .mocked(apiGet)
+      .mock.calls.filter(
+        (c) =>
+          String(c[0]).includes('/api/images') &&
+          !String(c[0]).includes('/facets') &&
+          !String(c[0]).includes('/ids'),
+      )
+    const last = historyCalls[historyCalls.length - 1]
+    expect((last[1] as Record<string, unknown>)?.favorite).toBe(true)
+  })
+
+  it('工具栏「同步提示词」开启后，卡片收藏请求带 with_prompt', async () => {
+    const wrapper = await mountView()
+    const toggle = wrapper.findAll('button').find((b) => b.text().includes('同步提示词'))
+    expect(toggle).toBeTruthy()
+
+    await toggle!.trigger('click')
+    await flushPromises()
+    expect(useSettings().favoriteWithPrompt.value).toBe(true)
+
+    await wrapper.find('.card .fav').trigger('click')
+    await flushPromises()
+
+    expect(apiPost).toHaveBeenCalledWith('/api/images/1/favorite', undefined, {
+      with_prompt: true,
+      favorite: true,
+    })
+  })
   it('批量弹层提供「继承分类」与「投喂处理」', async () => {
     const wrapper = await mountView()
     const picks = wrapper.findAll('.card .pick')
@@ -324,15 +391,62 @@ describe('GalleryView 清理失效', () => {
     await wrapper.findAll('.btn').find((b) => b.text().includes('应用到选中的'))!.trigger('click')
     await flushPromises()
 
-    const batchCalls = vi
-      .mocked(apiPost)
-      .mock.calls.filter((c) => String(c[0]) === '/api/assets/overrides/batch')
-    expect(batchCalls).toHaveLength(1)
-    expect(batchCalls[0][1]).toMatchObject({
-      asset_type: 'image',
-      keys: ['1', '2'],
+    const ratingCalls = businessPostCalls().filter((c) => String(c[0]) === '/api/images/rating')
+    expect(ratingCalls).toHaveLength(1)
+    expect(ratingCalls[0][1]).toMatchObject({
+      ids: [1, 2],
       rating: 'nsfw',
+      sync_prompt: true,
     })
+  })
+
+  it('右键单张图弹出菜单，标 18+ 只改这一张并同步提示词', async () => {
+    const wrapper = await mountView()
+    await wrapper.findAll('.card')[0].trigger('contextmenu', { clientX: 40, clientY: 60 })
+    await flushPromises()
+
+    const menu = wrapper.find('.ctx-menu')
+    expect(menu.exists()).toBe(true)
+
+    const nsfwItem = wrapper.findAll('.ctx-item').find((b) => b.text().includes('标为 18+'))
+    await nsfwItem!.trigger('click')
+    await flushPromises()
+
+    const calls = businessPostCalls().filter((c) => String(c[0]) === '/api/images/rating')
+    expect(calls).toHaveLength(1)
+    expect(calls[0][1]).toMatchObject({ ids: [1], rating: 'nsfw', sync_prompt: true })
+    // 点完即关，不留浮层
+    expect(wrapper.find('.ctx-menu').exists()).toBe(false)
+  })
+
+  it('右击已选中的图时，分级命令作用于整批', async () => {
+    const wrapper = await mountView()
+    const picks = wrapper.findAll('.card .pick')
+    await picks[0].trigger('click')
+    await picks[1].trigger('click')
+    await flushPromises()
+
+    await wrapper.findAll('.card')[0].trigger('contextmenu', { clientX: 10, clientY: 10 })
+    await flushPromises()
+    await wrapper.findAll('.ctx-item').find((b) => b.text().includes('标为安全'))!.trigger('click')
+    await flushPromises()
+
+    const calls = businessPostCalls().filter((c) => String(c[0]) === '/api/images/rating')
+    expect(calls.at(-1)?.[1]).toMatchObject({ ids: [1, 2], rating: 'safe' })
+  })
+
+  it('右键「清除分级覆盖」按空串提交，关掉同步时只改图片', async () => {
+    // 同步开关是持久化设置：先落成本机关闭，再挂载（工具栏那个「★ 同步提示词」是收藏联动，不是它）
+    store.set('pb.gallery.ratingSyncPrompt', '0')
+    const wrapper = await mountView()
+
+    await wrapper.findAll('.card')[0].trigger('contextmenu', { clientX: 10, clientY: 10 })
+    await flushPromises()
+    await wrapper.findAll('.ctx-item').find((b) => b.text().includes('清除分级覆盖'))!.trigger('click')
+    await flushPromises()
+
+    const calls = businessPostCalls().filter((c) => String(c[0]) === '/api/images/rating')
+    expect(calls.at(-1)?.[1]).toMatchObject({ ids: [1], rating: '', sync_prompt: false })
   })
 
   it('批量删除的「同时删磁盘文件」勾选态会被记住并随请求发送', async () => {
@@ -400,6 +514,91 @@ describe('GalleryView 清理失效', () => {
     // mock 数据里 id=2 是第二张（下标 1）
     expect(wrapper.findComponent(Lightbox).props('index')).toBe(1)
     localStorage.setItem('pb.session.gallery', JSON.stringify({ viewerId: null }))
+  })
+
+  /**
+   * 「返回图片」是 SPA 内跳转：列表还在 TanStack 缓存里，挂载瞬间 items 就是满的，
+   * `watch(items)` 不会触发。回归点——不能因为数据没"变化"就把滚动位置丢掉。
+   */
+  it('从提示词页返回时恢复网格滚动位置（列表命中缓存）', async () => {
+    const queryClient = new QueryClient()
+    const first = await mountView({ queryClient })
+    const grid = first.find('.grid').element as HTMLElement
+    grid.scrollTop = 500
+    first.unmount()
+
+    expect(JSON.parse(store.get('pb.session.gallery') as string).scrollTop).toBe(500)
+
+    const back = await mountView({ queryClient })
+    expect((back.find('.grid').element as HTMLElement).scrollTop).toBe(500)
+  })
+
+  /**
+   * 深链弹窗不能等后端：从提示词页返回时列表还在缓存里，先开灯箱再静默取最新。
+   * 这里让按文件名查找的那条请求永远不返回，灯箱仍必须出现。
+   */
+  it('深链优先用缓存里的记录开灯箱，不等后端那一次查找', async () => {
+    const queryClient = new QueryClient()
+    queryClient.setQueryData(
+      ['history', 1, 60, 'newest', null, '', 'all', false, false, '', '', '', '', '', ''],
+      { items: baseHistoryRows(), total: 2, page: 1, page_size: 60 },
+    )
+
+    const original = vi.mocked(apiGet).getMockImplementation()
+    vi.mocked(apiGet).mockImplementation(((path: string, params?: Record<string, unknown>) => {
+      // 模拟服务端卡顿：按文件名查图那条永远不返回
+      if (path === '/api/images' && params?.search) return new Promise(() => {})
+      return original!(path, params as never)
+    }) as never)
+
+    try {
+      const wrapper = await mountView({ queryClient, path: '/gallery?image=b.png' })
+      await flushPromises()
+      const lightbox = wrapper.findComponent(Lightbox)
+      expect(lightbox.exists()).toBe(true)
+      expect((lightbox.props('items') as Array<{ filename: string }>)[0].filename).toBe('b.png')
+    } finally {
+      vi.mocked(apiGet).mockImplementation(original as never)
+    }
+  })
+
+  it('灯箱跳到提示词时带上当前图文件名，并保留灯箱以便返回', async () => {
+    const wrapper = await mountView()
+    await wrapper.findAll('.card')[0].trigger('click')
+    await flushPromises()
+
+    const lightbox = wrapper.findComponent(Lightbox)
+    lightbox.vm.$emit('jump-to-prompt', 99)
+    await flushPromises()
+
+    // 第二个参数供提示词页「返回图片」回到这张图
+    expect(wrapper.emitted('jump-to-prompt')?.[0]).toEqual([99, 'a.png'])
+    // 不主动关灯箱：离开画廊时保存的会话让浏览器后退也能恢复
+    expect(wrapper.findComponent(Lightbox).exists()).toBe(true)
+  })
+
+  it('灯箱打开后列表新增图片，当前图不会被挤掉', async () => {
+    const wrapper = await mountView()
+    await flushPromises()
+
+    // 打开第二张（id=2 / 下标 1）
+    await wrapper.findAll('.card')[1].trigger('click')
+    await flushPromises()
+    const lightbox = wrapper.findComponent(Lightbox)
+    expect(lightbox.props('index')).toBe(1)
+    expect((lightbox.props('items') as Array<{ id: number }>)[1].id).toBe(2)
+
+    // 模拟后台刷新：出图完成 / 窗口回焦后新图插到列表最前
+    historyRows.unshift({ ...baseHistoryRows()[0], id: 3, filename: 'c.png' })
+    await testQueryClient!.invalidateQueries({ queryKey: ['history'] })
+    await flushPromises()
+    await wrapper.vm.$nextTick()
+
+    // 网格确实刷新到了 3 张，但灯箱仍停在原来那张
+    expect(wrapper.findAll('.card')).toHaveLength(3)
+    const after = wrapper.findComponent(Lightbox)
+    expect(after.props('index')).toBe(1)
+    expect((after.props('items') as Array<{ id: number }>)[1].id).toBe(2)
   })
 
   it('卡片由缩略图、元信息行与操作区三段组成', async () => {

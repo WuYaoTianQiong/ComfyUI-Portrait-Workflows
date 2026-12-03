@@ -57,7 +57,7 @@ NODE_CLASS_MAPPINGS = {
 #
 # 为什么不用原生 ResolutionSelector：它的 megapixels 是手填浮点，单位是 MiP
 # （1024×1024），还得自己心算会出多大。这里拆成「原生像素量（该工作流本来多大）」
-# × 「画质倍率（0.25x~2.0x）」——倍率与 Atelier 的画质档同名同义，1:1 对得上。
+# × 「画质倍率（0.1x~2.0x）」——倍率与 Atelier 的画质档同名同义，1:1 对得上。
 #
 # 面积 = 原生面积 × 倍率²，所以 1.5x 是 2.25 倍面积，不是 1.5 倍。
 # API 里同时保留 aspect_ratio / multiple 名称，Atelier 的 resolver 识别照旧可用。
@@ -80,6 +80,7 @@ BASE_MEGAPIXELS = [1.0, 1.25, 1.5, 1.8, 2.16, 2.34, 2.4, 3.0, 4.0]
 
 # 与 Atelier app/services/quality_keys.py 的 QUALITY_SCALES 保持一致
 QUALITY_SCALES = {
+    "0.1x": 0.1,
     "0.25x": 0.25,
     "0.5x": 0.5,
     "0.75x": 0.75,

@@ -75,6 +75,19 @@ async def lifespan(app: FastAPI):
     writer.start()
     start_submit_worker()
 
+    # 后台预热 ComfyUI object_info：冷启动那次拉取实测约 3 秒（大响应 + 首次
+    # SSLContext），把它挪到启动阶段，首次点开画廊列工作流就不用干等。
+    # 失败无所谓 —— 请求路径只读缓存，拿不到会走降级路径。
+    from app.services.comfyui_client import warm_object_info
+
+    warm_object_info()
+
+    # ComfyUI 事件流：进度与完成时刻的主信号源，让 1s 轮询降级成 5s 对账。
+    # 连不上不影响功能 —— 写者会自动退回快轮询（ATELIER_COMFYUI_WS=0 可强制关闭）。
+    from app.services.comfy_events import start as start_comfy_events
+
+    start_comfy_events(stop_event)
+
     # 自动打开浏览器（ATELIER_NO_BROWSER=1 时跳过，供冒烟/测试使用）
     if not settings.no_browser:
         threading.Thread(target=_open_browser, daemon=True).start()
@@ -139,6 +152,9 @@ app.add_middleware(
 class RequestLogMiddleware(BaseHTTPMiddleware):
     """请求 ID + 耗时日志：出问题时能按 rid 串起一次操作的所有请求。"""
 
+    #: 超过这个耗时再补一条带查询串的 WARNING，用来定位"哪条查询慢"。
+    _SLOW_REQUEST_MS = 800
+
     async def dispatch(self, request, call_next):
         rid = request.headers.get("x-request-id") or uuid.uuid4().hex[:8]
         request.state.request_id = rid
@@ -156,6 +172,14 @@ class RequestLogMiddleware(BaseHTTPMiddleware):
                 "%s %s -> %d %.0fms rid=%s",
                 request.method, request.url.path, response.status_code, elapsed_ms, rid,
             )
+            # 慢请求单独留一条带查询串的：只因"哪条查询"跟"哪条查询慢"才能对上，
+            # 路径日志里 `/api/images` 有十几种查法，光看路径分辨不出来。
+            if elapsed_ms >= self._SLOW_REQUEST_MS:
+                logger.warning(
+                    "慢请求 %s %s?%s -> %d %.0fms rid=%s",
+                    request.method, request.url.path, request.url.query,
+                    response.status_code, elapsed_ms, rid,
+                )
         elif elapsed_ms > 1500:
             logger.warning("慢请求 %s %s -> %d %.0fms rid=%s",
                            request.method, request.url.path, response.status_code, elapsed_ms, rid)
@@ -166,6 +190,7 @@ app.add_middleware(RequestLogMiddleware)
 
 # 注册路由
 from app.routers.prompts import router as prompts_router
+from app.routers.prompt_quality import router as prompt_quality_router
 from app.routers.jobs import router as jobs_router
 from app.routers.images import router as images_router
 from app.routers.comfyui import router as comfyui_router
@@ -183,6 +208,9 @@ from app.routers.reference_upload import router as reference_upload_router
 from app.routers.reference_sheet import router as reference_sheet_router
 from app.routers.reference_fragments import router as reference_fragments_router
 
+# 必须先于 prompts_router 注册：/prompts/{prompt_id} 会吞掉 /prompts/duplicates
+# 与 /prompts/ethnicity（FastAPI 按注册顺序匹配）。
+app.include_router(prompt_quality_router, prefix="/api")
 app.include_router(prompts_router, prefix="/api")
 app.include_router(jobs_router, prefix="/api")
 app.include_router(images_router, prefix="/api")
